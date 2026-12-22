@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.17.1
+// @version      1.18.0
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -65,7 +65,7 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.17.1'; // keep in sync with @version
+    const VERSION = '1.18.0'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
@@ -3398,18 +3398,28 @@ void main() {
             applySettings(Object.assign({ preset: p.name }, presetValues(p)));
     }
 
-    // Saves the current deband parameters as one of the user's presets,
-    // replacing theirs with the same name in any case. Returns whether it did.
-    function savePreset(name) {
-        const preset = Object.assign({ name }, presetValues(settings));
-        const i = customPresets.findIndex((p) => sameName(p.name, name));
-        if (i >= 0)
-            customPresets[i] = preset;
-        else
-            customPresets.push(preset);
+    // Keeps presets as the user's, each replacing theirs with the same name
+    // in any case
+    function keepPresets(presets) {
+        for (const p of presets) {
+            const preset = Object.assign({ name: p.name }, presetValues(p));
+            const i = customPresets.findIndex((q) => sameName(q.name, p.name));
+            if (i >= 0)
+                customPresets[i] = preset;
+            else
+                customPresets.push(preset);
+        }
         savePresets();
+        refreshPanel();
+    }
+
+    // Saves the current deband parameters as one of the user's presets.
+    // Returns whether that replaced one.
+    function savePreset(name) {
+        const replaces = customPresets.some((p) => sameName(p.name, name));
+        keepPresets([Object.assign({}, settings, { name })]);
         applySettings({ preset: name });
-        return i >= 0;
+        return replaces;
     }
 
     function deletePreset(name) {
@@ -3420,13 +3430,24 @@ void main() {
 
     // One line of mpv.conf as [[option, value or null]], following mpv's
     // options/parse_configfile.c: # starts a comment outside quotes, values
-    // may be "quoted", 'quoted' or %length%quoted. A line of command line
-    // flags ("--deband-threshold=35 --deband-grain=16") gives each of them.
+    // may be "quoted", 'quoted' or %length%quoted. A command line gives each
+    // of its flags, whatever program or files it names.
     function mpvLineOptions(line) {
         line = line.trim();
-        if (/^--\S+\s+--/.test(line))
-            return line.split(/\s+(?=--)/).flatMap(mpvLineOptions);
-        const m = /^(?:--)?([\w-]+)\s*(?:=\s*(?:"([^"]*)"\s*(?:#.*)?|'([^']*)'\s*(?:#.*)?|%(\d+)%(.*)|(.*))|(?:#.*)?)$/.exec(line);
+        if (!/^(?:#|[a-z][\w-]*\s*(?:=|#|$))/i.test(line) && /(?:^|\s)["']?--?[a-z]/i.test(line)) {
+            const options = [];
+            // Split into words as a shell does, with quotes anywhere in them
+            for (const word of line.match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g)) {
+                const arg = word.replace(/"([^"]*)"|'([^']*)'/g, '$1$2');
+                if (arg === '--' || arg.startsWith('#'))
+                    break; // only files, or a comment, from here on
+                const flag = /^--?([a-z][\w-]*)(?:=(.*))?$/i.exec(arg);
+                if (flag)
+                    options.push([flag[1], flag[2] ?? null]);
+            }
+            return options;
+        }
+        const m = /^([\w-]+)\s*(?:=\s*(?:"([^"]*)"\s*(?:#.*)?|'([^']*)'\s*(?:#.*)?|%(\d+)%(.*)|(.*))|(?:#.*)?)$/.exec(line);
         if (!m)
             return []; // blank, a comment or not an option
         let value = m[2] ?? m[3] ?? null;
@@ -3437,107 +3458,146 @@ void main() {
         return [[m[1], value]];
     }
 
-    // Applies mpv.conf text or command line flags the way mpv would at
-    // startup: deband=yes, the four deband-* values, vo (gpu or gpu-next as the
-    // mode; Fast and Fastest count as gpu-next and stay) and glsl-shaders
-    // (a CfL shader as the chroma upscaling). Profiles only count where a
-    // top-level profile=<name> applies them; auto profiles are skipped, as
-    // their conditions can't be checked here. Options the text doesn't set
-    // keep their values. Returns a summary for the status line.
-    function parseMpvOptions(text) {
+    // Profiles that come with mpv (etc/builtin.conf). None of them sets a
+    // deband option or a shader.
+    const MPV_PROFILES = ['default', 'pseudo-gui', 'builtin-pseudo-gui', 'libmpv', 'encoding', 'fast', 'high-quality',
+                          'gpu-hq', 'low-latency', 'sw-fast', 'osd-box', 'sub-box', 'box'];
+
+    // Reads mpv.conf text or a command line the way mpv would at startup,
+    // without changing anything. Returns
+    //   changes   settings the top level gives, with the profiles it applies:
+    //             deband=yes, the four deband-* values, vo (gpu or gpu-next as
+    //             the mode; Fast and Fastest count as gpu-next and stay) and
+    //             glsl-shaders (a CfL shader as the chroma upscaling)
+    //   found     the same in words
+    //   profiles  every profile that sets deband-* values, with the four it
+    //             ends up with: [{ name, iterations, threshold, range, grain,
+    //             about }]
+    //   more      whether one of those also sets vo or shaders
+    //   notes     what was left out, and why
+    // Text that sets any deband-* value gets mpv's defaults for the others.
+    function readMpvOptions(text) {
+        const notes = new Set();
         const top = [];
         const profiles = new Map();
         let section = top;
-        for (const line of text.replace(/^﻿/, '').split(/\r?\n/)) {
+        for (const line of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
             const header = /^\s*\[([^\]]*)\]\s*(?:#.*)?$/.exec(line);
             if (header) {
                 const name = header[1];
-                section = name === 'default' ? top : profiles.get(name) || [];
-                if (name !== 'default')
+                section = !name || name === 'default' ? top : profiles.get(name) || [];
+                if (section !== top)
                     profiles.set(name, section);
-            } else {
-                section.push(...mpvLineOptions(line));
+                continue;
             }
-        }
-
-        const values = {};
-        let shaders = null; // the glsl-shaders list, once the text touches it
-        const used = new Set();
-        const run = (options, depth) => {
-            for (let [name, value] of options) {
-                // Flags take no-name for name=no
+            for (let [name, value] of mpvLineOptions(line)) {
+                // no-name stands for name=no
                 if (name.startsWith('no-') && value === null) {
                     name = name.slice(3);
                     value = 'no';
                 }
+                // mpv leaves out values it can't take, so the ones before stay
+                const skip = (takes) => notes.add(`Skipped ${name}${value === null ? '' : '=' + value}: mpv takes ${takes}.`);
                 const param = /^deband-(iterations|threshold|range|grain)$/.exec(name);
-                if (name === 'deband') {
-                    if (value === null || value === 'yes' || value === 'no')
-                        values.enabled = value !== 'no';
-                } else if (param && isFinite(parseFloat(value))) {
+                if (param) {
+                    const whole = param[1] === 'iterations';
                     const [lo, hi] = LIMITS[param[1]];
-                    const v = Math.min(hi, Math.max(lo, parseFloat(value)));
-                    values[param[1]] = param[1] === 'iterations' ? Math.round(v) : v;
-                } else if (name === 'vo' && value !== null) {
-                    values.vo = value.split(',')[0].trim();
-                } else if (name === 'glsl-shaders' && value !== null) {
+                    const v = value ? Number(value) : NaN;
+                    if (!(v >= lo && v <= hi) || (whole && !Number.isInteger(v))) {
+                        skip(`a ${whole ? 'whole ' : ''}number from ${lo} to ${hi}`);
+                        continue;
+                    }
+                    value = v;
+                } else if (name === 'deband' && ![null, 'yes', 'no'].includes(value)) {
+                    skip('yes or no');
+                    continue;
+                } else if (name === 'include' && value) {
+                    notes.add(`Can't open include=${value} from here. If it sets deband options, paste its lines in place of that one.`);
+                }
+                section.push([name, value]);
+            }
+        }
+
+        // What a list of options sets, through the profiles it applies
+        const read = (options, to = { values: {}, shaders: null }, within = []) => {
+            for (const [name, value] of options) {
+                if (name === 'deband') {
+                    to.enabled = value !== 'no';
+                } else if (name.startsWith('deband-') && PRESET_KEYS.includes(name.slice(7))) {
+                    to.values[name.slice(7)] = value;
+                } else if (value === null) {
+                    if (name === 'glsl-shaders-clr')
+                        to.shaders = [];
+                } else if (name === 'vo') {
+                    to.vo = value.split(',')[0].trim();
+                } else if (name === 'glsl-shaders') {
                     // Paths are separated by ; on Windows and : elsewhere
-                    shaders = value.split(/;|:(?![\\/])/).map((s) => s.trim()).filter(Boolean);
-                } else if (/^glsl-shaders?(-append|-add)?$/.test(name) && value !== null) {
-                    shaders = (shaders || []).concat(value);
-                } else if (name === 'glsl-shaders-pre' && value !== null) {
-                    shaders = [value].concat(shaders || []);
-                } else if (name === 'glsl-shaders-clr') {
-                    shaders = [];
-                } else if (name === 'glsl-shaders-remove' && value !== null) {
-                    shaders = (shaders || []).filter((s) => s !== value);
-                } else if (name === 'glsl-shaders-toggle' && value !== null) {
-                    shaders = (shaders || []).includes(value) ? shaders.filter((s) => s !== value) : (shaders || []).concat(value);
-                } else if (name === 'profile' && value !== null && depth < 10) {
-                    // Built-in profiles (high-quality, fast...) don't touch these
-                    for (const p of value.split(',').map((s) => s.trim())) {
-                        if (profiles.has(p)) {
-                            used.add(p);
-                            run(profiles.get(p), depth + 1);
-                        }
+                    to.shaders = value.split(/;|:(?![\\/])/).map((s) => s.trim()).filter(Boolean);
+                } else if (/^glsl-shaders?(-append|-add)?$/.test(name)) {
+                    to.shaders = (to.shaders || []).concat(value);
+                } else if (name === 'glsl-shaders-pre') {
+                    to.shaders = [value].concat(to.shaders || []);
+                } else if (name === 'glsl-shaders-remove') {
+                    to.shaders = (to.shaders || []).filter((s) => s !== value);
+                } else if (name === 'glsl-shaders-toggle') {
+                    to.shaders = (to.shaders || []).includes(value) ? to.shaders.filter((s) => s !== value) : (to.shaders || []).concat(value);
+                } else if (name === 'profile') {
+                    for (const p of value.split(',').map((s) => s.trim()).filter(Boolean)) {
+                        if (profiles.has(p) && !within.includes(p))
+                            read(profiles.get(p), to, within.concat(p));
+                        else if (!profiles.has(p) && !MPV_PROFILES.includes(p))
+                            notes.add(`Profile ${p} is applied but isn't in this text.`);
                     }
                 }
             }
+            return to;
         };
-        run(top, 0);
+        // The four values in words, marking the ones nothing set. Lines only
+        // break between them.
+        const inWords = (values) => PRESET_KEYS.map((k) => {
+            const v = values[k] ?? DEFAULTS[k];
+            return (k === 'iterations' ? `${v} iteration${v === 1 ? '' : 's'}` : `${k} ${v}`) + (k in values ? '' : ' (default)');
+        }).map((s) => s.replace(/ /g, '\u00a0')).join(', ');
 
-        const applied = [];
+        const base = read(top);
         const changes = {};
-        // deband=no is ignored: an mpv.conf often has it at the top with an
+        const found = [];
+        // deband=no is left out: an mpv.conf often has it at the top with an
         // auto profile turning debanding back on for some videos (streams,
         // say), which can't be told apart here
-        if (values.enabled) {
+        if (base.enabled) {
             changes.enabled = true;
-            applied.push('deband=yes');
+            found.push('Debanding on');
+        } else if (base.enabled === false) {
+            notes.add('Left out deband=no; the switch at the top of this panel turns debanding off.');
         }
-        for (const k of PRESET_KEYS) {
-            if (k in values) {
-                changes[k] = values[k];
-                applied.push(`deband-${k}=${values[k]}`);
-            }
+        if (Object.keys(base.values).length) {
+            Object.assign(changes, presetValues(DEFAULTS), base.values);
+            found.push(inWords(base.values));
         }
-        if (values.vo === 'gpu' || values.vo === 'gpu-next') {
-            const nextLike = settings.algo === 'fast' || settings.algo === 'fastest';
-            changes.algo = values.vo === 'gpu' ? 'gpu' : nextLike ? settings.algo : 'gpu-next';
-            applied.push('vo=' + values.vo);
+        if (base.vo === 'gpu' || base.vo === 'gpu-next') {
+            const stays = base.vo === 'gpu-next' && { fast: 'Fast', fastest: 'Fastest' }[settings.algo];
+            changes.algo = stays ? settings.algo : base.vo;
+            found.push(stays ? `Mode stays ${stays}, which counts as gpu-next` : `Mode ${base.vo}`);
         }
-        if (shaders) {
-            const cfl = shaders.map((s) => /CfL_Prediction(_Lite)?\.glsl$/i.exec(s)).find(Boolean);
+        if (base.shaders) {
+            const cfl = base.shaders.map((s) => /CfL_Prediction(_Lite)?\.glsl$/i.exec(s)).find(Boolean);
             changes.chroma = !cfl ? 'browser' : cfl[1] ? 'cfl-lite' : 'cfl';
-            applied.push(cfl ? (cfl[1] ? 'CfL Lite' : 'CfL') + ' shader' : 'browser chroma (no CfL shader)');
+            found.push('Chroma upscaling ' + (cfl ? (cfl[1] ? 'CfL Lite' : 'CfL') : 'Browser, as no CfL shader is loaded'));
         }
-        applySettings(changes);
 
-        const skipped = profiles.size - used.size;
-        return (applied.length ? 'Applied ' + applied.join(', ') : 'Found no deband, vo or shader options') +
-               (used.size ? ` (with profile ${[...used].join(', ')})` : '') +
-               (values.enabled === false ? '; ignored deband=no' : '') +
-               (skipped ? `; skipped ${skipped} profile${skipped === 1 ? '' : 's'} not applied at the top level` : '');
+        // Applying a profile puts its values over the top level's
+        const presets = [];
+        let more = false;
+        for (const [name, options] of profiles) {
+            const own = read(options, undefined, [name]);
+            if (!name.trim() || !Object.keys(own.values).length)
+                continue;
+            const values = Object.assign({}, base.values, own.values);
+            presets.push(Object.assign({ name: name.trim(), about: inWords(values) }, presetValues(DEFAULTS), values));
+            more = more || !!own.vo || !!own.shaders;
+        }
+        return { changes, found, profiles: presets, more, notes: [...notes] };
     }
 
     // The panel lives in a shadow root, so YouTube's styles don't reach it and
@@ -3620,6 +3680,7 @@ textarea { width: 100%; resize: vertical; font: 12px/1.5 ui-monospace, Consolas,
 .btn:hover { background: var(--hover); }
 .btn.primary { background: var(--accent); color: #0f0f0f; }
 .btn.primary:hover { background: #65b8ff; }
+.btn:disabled { opacity: 0.4; pointer-events: none; }
 .btn.danger { color: var(--error); }
 .btn.danger.armed { background: var(--error); color: #fff; }
 
@@ -3666,6 +3727,15 @@ a:hover { text-decoration: underline; }
 .switch[aria-checked="true"]::after { transform: translateX(16px); }
 .key { flex: none; width: 128px; text-align: center; font-weight: 500; cursor: pointer; caret-color: transparent; }
 .key:focus { color: var(--accent); }
+
+.drop textarea { border-color: var(--accent); }
+.found { margin-top: 10px; border-radius: 8px; background: var(--raised); font-size: 12px; overflow-wrap: anywhere; }
+.part { padding: 8px 10px; }
+.part + .part { border-top: 1px solid var(--line); }
+.check { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; cursor: pointer; }
+.check input { flex: none; width: 14px; height: 14px; margin: 1px 0 0; accent-color: var(--accent); }
+.check .text > :first-child { font-weight: 500; }
+.note { color: var(--muted); }
 
 .now { margin-top: 6px; color: var(--muted); font-size: 11.5px; }
 
@@ -3867,6 +3937,141 @@ a:hover { text-decoration: underline; }
             };
             return root;
         };
+        // A text box for mpv options, with what they come to written underneath
+        // before anything changes: what the top level sets, with Apply, and
+        // the profiles that set deband values, with ticks to keep as presets
+        const mpvImport = () => {
+            const text = el('textarea', {
+                rows: 3, spellcheck: false, 'aria-label': 'mpv options',
+                placeholder: 'deband-iterations=2\ndeband-threshold=35\nglsl-shaders=~~/CfL_Prediction.glsl',
+                oninput: () => {
+                    const first = result.hidden;
+                    root.refresh();
+                    if (first)
+                        reveal();
+                },
+            });
+            // Scrolls down to what the text comes to, as far as the text box
+            // stays in view
+            const reveal = () => {
+                const view = root.closest('.body');
+                const r = root.getBoundingClientRect(), v = view.getBoundingClientRect();
+                view.scrollTop += Math.max(0, Math.min(r.bottom - v.bottom, r.top - v.top));
+            };
+            const open = async (files) => {
+                if (files.length !== 1)
+                    return say('Open one file at a time');
+                if (files[0].size > 1e6)
+                    return say(`${files[0].name} is too big to be an mpv.conf`);
+                try {
+                    text.value = await files[0].text();
+                } catch (e) {
+                    return say(`Can't read ${files[0].name}: ${e.message}`);
+                }
+                root.refresh();
+                reveal();
+            };
+            const picker = el('input', {
+                type: 'file', accept: '.conf,.txt', hidden: true,
+                onchange: () => {
+                    if (picker.files.length)
+                        open([...picker.files]);
+                    picker.value = ''; // so the same file can be opened again
+                },
+            });
+
+            const found = el('div');
+            const apply = el('div', { className: 'row end' }, button('Apply', () => {
+                const options = readMpvOptions(text.value);
+                applySettings(options.changes);
+                say(`Applied: ${options.found.join('; ')}`);
+            }, 'primary'));
+
+            const unticked = new Set(); // names, kept while the text is edited
+            let rows = []; // [{ preset, tick }]
+            const list = el('div');
+            const more = el('div', { className: 'desc', textContent: 'Presets keep the four deband values, not a profile\'s vo or shaders.' });
+            const ticked = () => rows.filter((r) => r.tick.checked && !r.tick.disabled).map((r) => r.preset);
+            const save = button('Save as presets', () => {
+                const presets = ticked();
+                keepPresets(presets);
+                say(`Saved ${presets.map((p) => p.name).join(', ')}; pick ${presets.length === 1 ? 'it' : 'one'} under Preset on the Deband tab`);
+            }, 'primary');
+            const refreshSave = () => { save.disabled = !ticked().length; };
+            const profiles = el('div', { className: 'part' }, el('div', { textContent: 'Profiles with deband values' }),
+                list, more, el('div', { className: 'row end' }, save));
+
+            const notes = el('div', { className: 'advice' });
+            const result = el('div', { className: 'found' }, el('div', { className: 'part' }, found, apply), profiles);
+
+            const root = el('div', {
+                ondragover: (e) => {
+                    if (!e.dataTransfer.types.includes('Files'))
+                        return;
+                    e.preventDefault();
+                    root.classList.add('drop');
+                },
+                ondragleave: (e) => {
+                    if (!root.contains(e.relatedTarget))
+                        root.classList.remove('drop');
+                },
+                ondrop: (e) => {
+                    root.classList.remove('drop');
+                    if (!e.dataTransfer.files.length)
+                        return; // dropped text goes where it was dropped
+                    e.preventDefault();
+                    open([...e.dataTransfer.files]);
+                },
+            },
+                text,
+                el('div', { className: 'row end' },
+                    el('span', { className: 'desc', style: { flex: '1', marginTop: '0' }, textContent: 'Paste or drop your mpv.conf, some of its lines, or a command line.' }),
+                    button('Open file', () => picker.click()), picker),
+                result, notes);
+
+            root.refresh = () => {
+                const options = readMpvOptions(text.value);
+                const any = options.found.length > 0;
+                found.replaceChildren(...(any ? options.found : [options.profiles.length
+                    ? 'Nothing to apply outside the profiles.' : 'No deband, vo or shader options to apply.'])
+                    .map((line) => el('div', { textContent: line })));
+                apply.hidden = !any;
+
+                rows = [];
+                list.replaceChildren(...options.profiles.map((p) => {
+                    // Presets are told apart by name in any case, and the
+                    // built-in ones keep theirs
+                    const builtIn = FACTORY_PRESETS.some((q) => sameName(q.name, p.name));
+                    const base = builtIn ? p.name + ' (mpv)' : p.name;
+                    let name = base;
+                    for (let i = 2; rows.some((r) => sameName(r.preset.name, name)); i++)
+                        name = `${base} ${i}`;
+                    const own = customPresets.find((q) => sameName(q.name, name));
+                    const saved = !!own && PRESET_KEYS.every((k) => own[k] === p[k]);
+                    const tick = el('input', {
+                        type: 'checkbox', checked: saved || !unticked.has(name), disabled: saved,
+                        onchange: () => {
+                            unticked[tick.checked ? 'delete' : 'add'](name);
+                            refreshSave();
+                        },
+                    });
+                    rows.push({ preset: Object.assign({}, p, { name }), tick });
+                    const note = saved ? 'Already saved' : own ? 'Replaces your preset' : builtIn ? `${p.name} is a built-in preset` : '';
+                    return el('label', { className: 'check' }, tick, el('span', { className: 'text' },
+                        el('span', { textContent: name }),
+                        ...(note ? [el('span', { className: 'note', textContent: ' · ' + note })] : []),
+                        el('span', { className: 'desc', textContent: p.about })));
+                }));
+                more.hidden = !options.more;
+                profiles.hidden = !rows.length;
+                refreshSave();
+
+                notes.replaceChildren(...options.notes.map((note) => el('div', { textContent: note })));
+                notes.hidden = !options.notes.length;
+                result.hidden = !text.value.trim();
+            };
+            return root;
+        };
         // A button per codec that switches this video to it, the one playing
         // highlighted, and the codec to prefer for every video
         const codecPicker = (preferences) => {
@@ -3982,6 +4187,7 @@ a:hover { text-decoration: underline; }
             ]),
             hotkeyToggle: hotkey('hotkeyToggle'),
             hotkeyPanel: hotkey('hotkeyPanel'),
+            mpv: mpvImport(), // no setting of its own; refreshed as presets and the mode change
         };
 
         const presetName = el('input', {
@@ -4003,11 +4209,6 @@ a:hover { text-decoration: underline; }
         };
         const saveButton = button('Save', saveAsPreset);
         saveButton.title = 'Save the four values above as a preset; an existing name of yours is updated';
-
-        const mpvText = el('textarea', {
-            rows: 3, spellcheck: false, 'aria-label': 'mpv options',
-            placeholder: 'deband-iterations=2\ndeband-threshold=35\nglsl-shaders=~~/CfL_Prediction.glsl',
-        });
 
         // Reset asks for a second click, since it can't be undone
         let disarm = null;
@@ -4057,11 +4258,7 @@ a:hover { text-decoration: underline; }
                     line('Toggle debanding', 'Turns debanding on and off', inputs.hotkeyToggle),
                     line('Open this panel', 'Shows and hides these settings', inputs.hotkeyPanel),
                     el('div', { className: 'desc', textContent: 'Click a shortcut, then press the new keys; Esc cancels.' })),
-                group('Import from mpv', false,
-                    mpvText,
-                    el('div', { className: 'row end' },
-                        el('span', { className: 'desc', style: { flex: '1', marginTop: '0' }, textContent: 'Paste your whole mpv.conf, some lines or flags.' }),
-                        button('Apply', () => say(parseMpvOptions(mpvText.value)), 'primary'))),
+                group('Import from mpv', false, inputs.mpv),
                 group(null, false, el('div', { className: 'row' }, reset)),
                 group('About', false,
                     el('div', { className: 'desc', style: { marginTop: '0' } },

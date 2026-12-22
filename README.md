@@ -102,27 +102,43 @@ and the other settings stay as they are.
 | Aggressive  | 4          | 100       | 8     | 32    | Hard, close-set steps like blocky dark scenes    |
 | Low bitrate | 4          | 128       | 16    | 48    | 480p and below, heavily compressed uploads       |
 
-To make your own, set the values (or [import them from mpv](#importing-from-mpv)),
-type a name under them and click **Save**. Saving under a name you already used
-updates that preset, and the bin button next to the list removes the selected
-one. When the values match no preset, the list shows **Custom**. **Reset all
-settings** doesn't remove your presets.
+To make your own, set the values, type a name under them and click **Save**, or
+[import the profiles of your mpv.conf](#importing-from-mpv). Saving under a name
+you already used updates that preset, and the bin button next to the list
+removes the selected one. When the values match no preset, the list shows
+**Custom**. **Reset all settings** doesn't remove your presets.
 
 ### Importing from mpv
 
-**Import from mpv** on the Advanced tab takes a whole `mpv.conf`, a few lines
-of one, or command line flags, and reads them the way mpv does at startup:
+<img src="docs/panel-import.png" width="270" align="right" alt="Import from mpv: a pasted config, the values it sets with an Apply button, and two profiles ticked to save as presets">
 
-- Comments are skipped, and profiles only count where a top-level
-  `profile=<name>` applies them. Auto profiles (`profile-cond`) are skipped,
-  since their conditions can't be checked in a browser.
-- It picks up `deband=yes`, the four `deband-*` values, `vo` (`gpu` or
-  `gpu-next` as the mode; Fast and Fastest count as gpu-next and stay picked)
-  and `glsl-shaders` (a CfL shader as the chroma upscaling).
-- Anything the text doesn't set keeps its value, and the status line lists
-  what was applied.
+**Import from mpv** on the Advanced tab takes a whole `mpv.conf` (pasted, dropped
+on it or picked with **Open file**), a few lines of one, or an mpv command line.
+It reads them the way mpv does at startup and shows what they come to, without
+changing anything yet:
 
-`deband=no` is ignored, so an import never turns debanding off. Configs often
+- **Apply** sets what the top level gives, including the profiles a top-level
+  `profile=<name>` applies: `deband=yes`, the four `deband-*` values, `vo`
+  (`gpu` or `gpu-next` as the mode; Fast and Fastest count as gpu-next and stay
+  picked) and `glsl-shaders` (a CfL shader as the chroma upscaling).
+- **Save as presets** keeps the ticked profiles as [presets](#presets). Every
+  profile that sets `deband-*` values is listed, also auto profiles
+  (`profile-cond`), whose conditions can't be checked in a browser. A preset
+  holds the four deband values the profile ends up with on top of the profiles
+  it includes and the top level, but not its `vo` or shaders.
+
+A profile named like one of your presets replaces it, which the list says
+first. One named like a built-in preset is saved as, for example, "Strong (mpv)".
+
+If the text sets any of the four `deband-*` values, the ones it leaves out get
+mpv's defaults, as they would in mpv, and are marked as such. Other settings it
+doesn't mention stay as they are.
+
+Whatever can't be used is listed underneath: values mpv would reject, profiles
+that aren't in the text, and `include` lines, since the script can't open other
+files.
+
+`deband=no` is left out, so an import never turns debanding off. Configs often
 set it at the top level and turn debanding back on in an auto profile, for
 example one for network streams, which is what YouTube is.
 
