@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.16.0
-// @description  Debands YouTube video in WebGPU or WebGL using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
+// @version      1.17.0
+// @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
 // @exclude      *://music.youtube.com/*
+// @exclude      *://accounts.youtube.com/*
+// @exclude      *://*.youtube.com/live_chat*
 // @license      LGPL-2.1-or-later
 // @homepageURL  https://github.com/Pagal3/youtube-deband
 // @downloadURL  https://raw.githubusercontent.com/Pagal3/youtube-deband/main/youtube-deband.user.js
@@ -28,9 +30,9 @@
  * Optionally the browser's chroma upscaling is replaced with Chroma from
  * Luma prediction on the rebuilt planes.
  *
- * Renders with WebGPU where the browser has it, otherwise WebGL2, otherwise
- * WebGL1. WebGPU imports the video frame as an external texture instead of
- * uploading a copy of it.
+ * Renders with WebGL2, or WebGL1 where the browser has no WebGL2. WebGPU can
+ * be picked instead: it imports the video frame as an external texture rather
+ * than uploading a copy of it.
  *
  * Shaders:
  *   gpu-next: libplacebo src/shaders/sampling.c pl_shader_deband() with
@@ -63,7 +65,7 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.16.0'; // keep in sync with @version
+    const VERSION = '1.17.0'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
@@ -75,19 +77,19 @@
         grain: 32,          // --deband-grain=<0..4096>
         preset: 'Default',  // preset picked last, shown while the four values above still match it
         chroma: 'browser',  // chroma upscaling: 'browser' (keep its) | 'cfl' | 'cfl-lite' (Chroma from Luma)
-        matrix: '709',      // YCbCr matrix the browser used to make RGB
+        matrix: 'auto',     // YCbCr matrix the browser used to make RGB: 'auto' (ask it) | '709' | '601'
         snap: true,         // round the recovered luma to the 8-bit code grid
         dither: true,       // dither the output down to 8 bits like mpv does
         precision: 'byte',  // video upload format: 'byte' (RGBA8) | 'half' (RGBA16F); WebGL2 and WebGPU copies.
                             // Browsers hand over the frame as 8-bit RGB, so RGBA16F gains nothing
-        backend: 'auto',    // 'auto' | 'webgpu' | 'webgl2' | 'webgl1'
+        backend: 'auto',    // 'auto' (WebGL2, or WebGL1 without it) | 'webgl2' | 'webgl1' | 'webgpu'
         codec: 'auto',      // video codec to steer YouTube to: 'auto' (its own pick) | 'av1' | 'vp9' | 'h264'
         quality: 'auto',    // quality to play videos in: 'auto' (YouTube's pick) | 'highest' | a QUALITIES level
         ambient: true,      // redraw YouTube's Ambient mode glow smoothly, without banding
         hotkeyToggle: 'Ctrl+Alt+d',
         hotkeyPanel: 'Ctrl+Alt+b',
         split: false,       // left half original, right half debanded
-        revision: 1,        // of the saved settings, for one-time migrations in loadSettings
+        revision: 2,        // of the saved settings, for one-time migrations in loadSettings
     };
     const LIMITS = {
         iterations: [0, 16],
@@ -125,6 +127,9 @@
             // nearly every saved copy holds it; it gains nothing, so move off it
             if (!(saved.revision >= 1))
                 saved.precision = 'byte';
+            // Before revision 2 the matrix was BT.709 unless set by hand
+            if (!(saved.revision >= 2) && saved.matrix === '709')
+                saved.matrix = 'auto';
             return Object.assign({}, DEFAULTS, saved, { revision: DEFAULTS.revision });
         } catch (e) {
             return Object.assign({}, DEFAULTS);
@@ -154,11 +159,16 @@
         } catch (e) { /* storage blocked, keep in memory */ }
     }
 
-    // Pick up presets saved or deleted in another tab
+    // Follow changes made in another tab. Saving writes every setting, so a
+    // tab left with old ones would undo them.
     window.addEventListener('storage', (e) => {
         if (e.key === PRESETS_KEY) {
             customPresets = loadPresets();
             refreshPanel();
+        } else if (e.key === STORAGE_KEY) {
+            const before = Object.assign({}, settings);
+            Object.assign(settings, loadSettings());
+            settingsChanged((key) => settings[key] !== before[key]);
         }
     });
 
@@ -1426,8 +1436,19 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
         }
 
+        // Frees the GPU memory now rather than whenever the canvas is collected
+        destroy() {
+            const lose = this.gl.getExtension('WEBGL_lose_context');
+            if (lose)
+                lose.loseContext();
+        }
+
+        get api() {
+            return this.webgl2 ? 'WebGL2' : 'WebGL1';
+        }
+
         get description() {
-            return `${this.webgl2 ? 'WebGL2' : 'WebGL1'}, ` +
+            return `${this.api}, ` +
                    `${this.fastest ? 'half resolution pass' : this.fast ? 'single pass' : (this.packed ? 'packed 16-bit' : 'float') + ' planes'}, ` +
                    `${this.uploadFormat === 'half' ? 'RGBA16F' : 'RGBA8'} upload` + CHROMA_DESCRIPTION[this.chroma];
         }
@@ -1478,16 +1499,11 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             return ok;
         }
 
-        // format is a WebGL2 sized format; on WebGL1, float picks half float
-        // RGBA instead of RGBA8
-        texture(w, h, format, float) {
+        // A texture without storage yet, left bound
+        texture() {
             const gl = this.gl;
             const tex = gl.createTexture();
             gl.bindTexture(gl.TEXTURE_2D, tex);
-            if (this.webgl2)
-                gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, h);
-            else
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, float ? this.halfType : gl.UNSIGNED_BYTE, null);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
             gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -1496,11 +1512,16 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             return tex;
         }
 
-        // A null floatFormat makes an RGBA8 target
+        // floatFormat is a WebGL2 sized format, half float RGBA on WebGL1; a
+        // null one makes an RGBA8 target
         target(w, h, floatFormat) {
             const gl = this.gl;
             const byte = this.packed || !floatFormat;
-            const tex = this.texture(w, h, byte ? gl.RGBA8 : floatFormat, !byte);
+            const tex = this.texture();
+            if (this.webgl2)
+                gl.texStorage2D(gl.TEXTURE_2D, 1, byte ? gl.RGBA8 : floatFormat, w, h);
+            else
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, byte ? gl.UNSIGNED_BYTE : this.halfType, null);
             const fbo = gl.createFramebuffer();
             gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
             gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
@@ -1533,8 +1554,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.fbos = [];
 
             const cw = Math.ceil(w / 2), ch = Math.ceil(h / 2);
-            this.src = this.texture(w, h, precision === 'half' ? gl.RGBA16F : gl.RGBA8);
-            this.srcAllocated = false;
+            this.src = this.texture(); // upload() gives it its storage
             if (!fast) {
                 this.yPrep = this.target(w, h, yFormat);
                 this.cPrep = this.target(cw, ch, gl.RG16F);
@@ -1562,21 +1582,21 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.checkUpload = true;
         }
 
+        // With texImage2D into an unsized format on every frame, not
+        // texSubImage2D into a texture allocated once: only then does Chromium
+        // copy the video straight into the texture. With a sized format, a
+        // given size or texSubImage2D it goes through copies in between, at
+        // about twice the GPU time.
         upload(video) {
             const gl = this.gl;
             gl.bindTexture(gl.TEXTURE_2D, this.src);
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
             gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-            if (this.webgl2) {
-                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.w, this.h, gl.RGBA,
-                                 this.uploadFormat === 'half' ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, video);
-            } else if (this.srcAllocated) {
-                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
-            } else {
+            if (this.uploadFormat === 'half')
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video);
+            else
                 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-                this.srcAllocated = true;
-            }
         }
 
         // inputs: [uniform name, texture, linear filtering]
@@ -1598,7 +1618,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             gl.drawArrays(gl.TRIANGLES, 0, 3);
         }
 
-        render(video, s) {
+        // k is the Kr and Kb of the matrix the browser made RGB with
+        render(video, s, k) {
             const gl = this.gl;
             this.resize(video.videoWidth, video.videoHeight, s);
             this.upload(video);
@@ -1609,7 +1630,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                     if (this.uploadFormat === 'half') {
                         // Fall back to an 8-bit upload
                         s.precision = 'byte';
-                        return this.render(video, s);
+                        return this.render(video, s, k);
                     }
                     throw new Error('Video upload failed (GL error ' + err + ')');
                 }
@@ -1621,7 +1642,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
             // Hardware filtering only works on unpacked float planes
             const linear = !this.packed;
-            const k = MATRICES[s.matrix] || MATRICES['709'];
             this.frame = (this.frame + 1) % 16777216;
             const legacy = s.algo === 'gpu';
             const random = Math.random();
@@ -1780,6 +1800,10 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.context.configure({ device, format: this.format, alphaMode: 'opaque' });
         }
 
+        get api() {
+            return 'WebGPU';
+        }
+
         get description() {
             return `WebGPU, ${this.fastest ? 'half resolution pass' : this.fast ? 'single pass' : 'float planes'}, ` +
                    (this.external ? 'imported video' : `${this.copyFormat === 'rgba16float' ? 'RGBA16F' : 'RGBA8'} copy`) +
@@ -1889,7 +1913,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             }
         }
 
-        render(video, s) {
+        render(video, s, k) {
             const device = this.device;
             this.resize(video.videoWidth, video.videoHeight, s);
             let src;
@@ -1900,14 +1924,13 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                     console.info('[yt-deband] WebGPU can\'t import the video, copying it instead:', e.message);
                     this.external = false;
                     this.pipelines = {};
-                    return this.render(video, s);
+                    return this.render(video, s, k);
                 }
             } else {
                 device.queue.copyExternalImageToTexture({ source: video }, { texture: this.src.tex }, [this.w, this.h]);
                 src = this.src.view;
             }
 
-            const k = MATRICES[s.matrix] || MATRICES['709'];
             this.frame = (this.frame + 1) % 16777216;
             const legacy = s.algo === 'gpu';
             const random = Math.random();
@@ -2049,49 +2072,92 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     let frameWindow = { since: -1, callbacks: 0, skips: 0 };
     let modeStreak = 0;
     let status = '';
+    let statusDetails = '';
+    // Whether the video is in or near the window; it isn't drawn otherwise
+    let onScreen = true;
+    // When this canvas's WebGL context was lost, or 0
+    let contextLost = 0;
     // Render rate and CPU time, summarized once a second in the panel
     const stats = { count: 0, cpu: 0, since: performance.now() };
 
-    function setStatus(text) {
+    // details go with it on the Advanced tab
+    function setStatus(text, details = '') {
         status = text;
+        statusDetails = details;
         if (panel)
-            panel.showStatus(text);
+            panel.showStatus();
         if (text.startsWith('Error') && !(panel && panel.root.style.display !== 'none'))
             showNotice('YouTube Deband: ' + text);
     }
 
-    // Short-lived message so failures are noticed without opening the panel
-    function showNotice(text) {
+    // Adds a short-lived message to the page, in the fullscreen element if
+    // there is one, as only that is drawn then
+    function addMessage(text, ms, style) {
         const n = document.createElement('div');
         n.textContent = text;
+        n.setAttribute('role', 'status');
         Object.assign(n.style, {
-            position: 'fixed', bottom: '24px', left: '24px', zIndex: '2147483647', maxWidth: '480px',
-            background: 'rgba(120,20,20,0.95)', color: '#fff', padding: '8px 12px', borderRadius: '6px',
+            position: 'fixed', zIndex: '2147483647', color: '#fff', padding: '8px 12px', borderRadius: '6px',
             font: '13px/1.4 system-ui, sans-serif', pointerEvents: 'none',
+        }, style);
+        (document.fullscreenElement || document.body || document.documentElement).append(n);
+        setTimeout(() => n.remove(), ms);
+        return n;
+    }
+
+    // So failures are noticed without opening the panel
+    function showNotice(text) {
+        addMessage(text, 8000, { bottom: '24px', left: '24px', maxWidth: '480px', background: 'rgba(120, 20, 20, 0.95)' });
+    }
+
+    // What a hotkey did, over the top of the player: debanding is subtle, so
+    // the picture alone may not tell
+    let toast = null;
+    function showToast(text) {
+        if (toast)
+            toast.remove();
+        const box = video && onScreen ? video.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth };
+        toast = addMessage(text, 1200, {
+            left: box.left + box.width / 2 + 'px', top: Math.max(box.top, 0) + 32 + 'px', transform: 'translateX(-50%)',
+            padding: '8px 16px', borderRadius: '18px', background: 'rgba(0, 0, 0, 0.7)', fontSize: '15px', fontWeight: '500',
         });
-        (document.body || document.documentElement).append(n);
-        setTimeout(() => n.remove(), 8000);
+    }
+
+    // What redraws a video besides its frames
+    const RENDER_EVENTS = ['seeked', 'loadeddata', 'resize', 'pause', 'enterpictureinpicture', 'leavepictureinpicture'];
+
+    function resetFrameWatch() {
+        lastPresented = -1;
+        frameWindow = { since: -1, callbacks: 0, skips: 0 };
+        modeStreak = 0;
     }
 
     function attach(v) {
         detach();
         video = v;
-        canvas = document.createElement('canvas');
+        const c = canvas = document.createElement('canvas');
         canvas.className = 'yt-deband-canvas';
         Object.assign(canvas.style, {
             position: 'absolute', pointerEvents: 'none', display: 'none',
         });
         v.after(canvas);
-        canvas.addEventListener('webglcontextlost', (e) => {
+        // Renderers let go of lose their context too; those don't count
+        c.addEventListener('webglcontextlost', (e) => {
+            if (c !== canvas)
+                return;
             e.preventDefault();
             debander = null;
-            setStatus('WebGL context lost');
-        });
-        canvas.addEventListener('webglcontextrestored', () => {
-            createDebander();
+            contextLost = performance.now();
+            setStatus('Waiting for the GPU: the WebGL context was lost');
             requestRender();
         });
-        for (const ev of ['seeked', 'loadeddata', 'resize'])
+        c.addEventListener('webglcontextrestored', () => {
+            if (c !== canvas)
+                return;
+            contextLost = 0;
+            createDebander();
+        });
+        for (const ev of RENDER_EVENTS)
             v.addEventListener(ev, requestRender);
         // While paused nothing redraws, so follow the video's box separately
         // (theater mode and fullscreen resize and move it; YouTube sets
@@ -2100,12 +2166,20 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         resize.observe(v);
         const style = new MutationObserver(syncBox);
         style.observe(v, { attributes: true, attributeFilter: ['style', 'class'] });
-        boxObservers = [resize, style];
+        // Scrolled away, to the comments say, it needn't be drawn. The margin
+        // has it drawn again just before it comes back into view.
+        const inView = new IntersectionObserver((entries) => {
+            const now = entries[entries.length - 1].isIntersecting;
+            if (now && !onScreen)
+                requestRender();
+            onScreen = now;
+        }, { rootMargin: '200px' });
+        inView.observe(v);
+        onScreen = true;
+        boxObservers = [resize, style, inView];
         watchFrames = !!v.requestVideoFrameCallback && !coarseTimers;
         perDisplayFrame = !watchFrames;
-        lastPresented = -1;
-        frameWindow = { since: -1, callbacks: 0, skips: 0 };
-        modeStreak = 0;
+        resetFrameWatch();
         createDebander();
         schedule();
     }
@@ -2113,7 +2187,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     function detach() {
         if (!video)
             return;
-        for (const ev of ['seeked', 'loadeddata', 'resize'])
+        for (const ev of RENDER_EVENTS)
             video.removeEventListener(ev, requestRender);
         if (frameCallbackId !== null && video.cancelVideoFrameCallback)
             video.cancelVideoFrameCallback(frameCallbackId);
@@ -2124,29 +2198,23 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             o.disconnect();
         boxObservers = [];
         canvas.remove();
-        if (debander && debander.destroy)
-            debander.destroy();
+        const old = debander;
         video = canvas = debander = creating = null;
+        contextLost = 0;
+        if (old)
+            old.destroy();
     }
 
-    // WebGPU failed on this page, so Auto uses WebGL until it reloads
-    let webgpuBroken = false;
     // Token of the renderer being set up, while it is (WebGPU sets up
     // asynchronously)
     let creating = null;
 
-    // Auto tries WebGPU first, then WebGL2, then WebGL1
+    // Auto is WebGL2, or WebGL1 without it. WebGPU reads the decoder's frame
+    // without copying it, but in Brave a vertical line flashed across the
+    // video for a frame now and then, which it never did on WebGL2, and with
+    // upload() as it is WebGPU measured heavier. So it is only used when picked.
     async function makeDebander(c, backend) {
-        if (backend === 'webgpu' || (backend === 'auto' && !webgpuBroken)) {
-            try {
-                return await WebGPUDebander.create(c);
-            } catch (e) {
-                if (backend === 'webgpu')
-                    throw e;
-                console.info('[yt-deband] WebGPU unavailable, using WebGL:', e.message);
-            }
-        }
-        return new WebGLDebander(c, backend);
+        return backend === 'webgpu' ? WebGPUDebander.create(c) : new WebGLDebander(c, backend);
     }
 
     function createDebander() {
@@ -2154,7 +2222,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         makeDebander(canvas, settings.backend).then((d) => {
             if (creating !== token) {
                 // Detached or replaced meanwhile
-                if (d.destroy)
+                if (d.canvas !== canvas)
                     d.destroy();
                 return;
             }
@@ -2162,7 +2230,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             debander = d;
             if (d.device)
                 watchDevice(d);
-            setStatus('Ready: ' + d.description);
+            setStatus(`Ready on ${d.api}`, d.description);
             requestRender();
         }, (e) => {
             if (creating !== token)
@@ -2175,8 +2243,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     }
 
     // A lost device (driver reset, GPU process crash) is set up again on a new
-    // canvas, so WebGL can take over if WebGPU doesn't come back; an error
-    // fails over
+    // canvas; an error stops the renderer
     function watchDevice(d) {
         d.device.lost.then((info) => {
             if (debander !== d || info.reason === 'destroyed')
@@ -2190,17 +2257,11 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         });
     }
 
-    // WebGPU broke while rendering. Auto carries on with WebGL, on a new
-    // canvas since a canvas keeps its first context type.
+    // WebGPU broke while rendering
     function webgpuFailed(message) {
         console.error('[yt-deband] WebGPU:', message);
-        if (settings.backend === 'auto') {
-            webgpuBroken = true;
-            attach(video);
-            return;
-        }
         canvas.style.display = 'none';
-        setStatus('Error: WebGPU: ' + message);
+        setStatus('Error: WebGPU failed; pick Auto under Renderer to use WebGL. ' + message);
         debander.destroy();
         debander = null;
     }
@@ -2219,14 +2280,20 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // so the mode only changes after 3 seconds in a row that call for it,
     // either way. A wrong switch is costly: on a high refresh rate display it
     // uploads and debands each video frame several times.
+    //
+    // Nothing is scheduled while debanding is off, so it costs nothing then;
+    // turning it on schedules again.
     function schedule() {
-        if (!video)
+        if (!video || !settings.enabled)
             return;
         if (watchFrames && frameCallbackId === null)
             frameCallbackId = video.requestVideoFrameCallback(onVideoFrame);
         if (perDisplayFrame && rafId === null) {
             let lastTime = -1;
             const tick = () => {
+                rafId = null;
+                if (!settings.enabled)
+                    return;
                 rafId = requestAnimationFrame(tick);
                 if (video && (!video.paused || video.currentTime !== lastTime)) {
                     lastTime = video.currentTime;
@@ -2239,6 +2306,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
     function onVideoFrame(now, meta) {
         frameCallbackId = null;
+        if (!settings.enabled)
+            return resetFrameWatch();
         if (lastPresented >= 0) {
             frameWindow.callbacks++;
             if (meta.presentedFrames - lastPresented > 1)
@@ -2250,8 +2319,12 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         // Seconds with few callbacks (low frame rate, paused) say nothing
         if (now - frameWindow.since >= 1000) {
             if (frameWindow.callbacks >= 10) {
-                // At 20 Hz, 24 fps video skips in 1 callback of 5, 60 fps in all
-                const throttled = frameWindow.skips * 6 >= frameWindow.callbacks;
+                // At 20 Hz, 24 fps video skips in 1 callback of 5, 60 fps in
+                // all; Firefox 159 gives about 25 a second. More callbacks
+                // than that with skips is a busy computer, which drawing more
+                // often would only slow down further.
+                const rate = frameWindow.callbacks * 1000 / (now - frameWindow.since);
+                const throttled = rate <= 30 && frameWindow.skips * 6 >= frameWindow.callbacks;
                 modeStreak = throttled !== perDisplayFrame ? modeStreak + 1 : 0;
                 if (modeStreak >= 3) {
                     modeStreak = 0;
@@ -2328,9 +2401,16 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     }
     document.addEventListener('fullscreenchange', syncBox);
 
-    // Redraw the current frame (settings changed, seeked while paused...)
+    // Redraw the current frame (settings changed, seeked while paused...),
+    // once however often it is asked for before the next one
+    let renderRequest = null;
     function requestRender() {
-        requestAnimationFrame(draw);
+        if (renderRequest !== null)
+            return;
+        renderRequest = requestAnimationFrame(() => {
+            renderRequest = null;
+            draw();
+        });
     }
 
     // Why the current video can't be debanded, or null
@@ -2341,31 +2421,36 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         if (video.videoWidth > debander.maxSize || video.videoHeight > debander.maxSize)
             return `${video.videoWidth}x${video.videoHeight} video exceeds this browser's ` +
                    `${debander.maxSize}px texture limit (fingerprinting protection). Use 1080p or lower.`;
-        if (hdrStream())
+        if (streamColor().hdr)
             return 'HDR video (PQ/HLG or BT.2020); only SDR BT.709/BT.601 is supported.';
         return null;
     }
 
-    // YouTube only serves HDR streams to HDR displays. The stream's color
-    // space comes from a WebCodecs VideoFrame, probed once per stream and
-    // resolution; without WebCodecs it is assumed to be SDR.
-    let hdrProbe = { key: null, hdr: false };
-    function hdrStream() {
+    // Whether the stream is HDR, which YouTube only serves to HDR displays,
+    // and the matrix the browser converts it to RGB with. Both come from a
+    // WebCodecs VideoFrame, probed once per stream and resolution; without
+    // WebCodecs it is assumed to be SDR and BT.709.
+    const DEFAULT_COLOR = { key: null, hdr: false, matrix: '709' };
+    let colorProbe = DEFAULT_COLOR;
+    function streamColor() {
         const key = `${video.currentSrc} ${video.videoWidth}x${video.videoHeight}`;
-        if (hdrProbe.key === key || typeof VideoFrame === 'undefined')
-            return hdrProbe.hdr;
-        let hdr = false;
+        if (colorProbe.key === key || typeof VideoFrame === 'undefined')
+            return colorProbe;
         try {
             const frame = new VideoFrame(video);
             const cs = frame.colorSpace;
             frame.close();
-            hdr = cs.transfer === 'pq' || cs.transfer === 'hlg' ||
-                  cs.primaries === 'bt2020' || cs.matrix === 'bt2020-ncl';
+            colorProbe = {
+                key,
+                hdr: cs.transfer === 'pq' || cs.transfer === 'hlg' ||
+                     cs.primaries === 'bt2020' || cs.matrix === 'bt2020-ncl',
+                // BT.601 goes by two names, for 525 and 625 lines
+                matrix: cs.matrix === 'smpte170m' || cs.matrix === 'bt470bg' ? '601' : '709',
+            };
         } catch (e) {
-            return false; // no frame yet, retry on the next draw
+            return DEFAULT_COLOR; // no frame yet, retry on the next draw
         }
-        hdrProbe = { key, hdr };
-        return hdr;
+        return colorProbe;
     }
 
     function draw() {
@@ -2376,6 +2461,16 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             canvas.style.display = 'none';
             return;
         }
+        // The browser's own picture-in-picture shows the video itself, and a
+        // placeholder here
+        if (document.pictureInPictureElement === video) {
+            canvas.style.display = 'none';
+            if (!status.startsWith('Paused'))
+                setStatus('Paused: picture-in-picture shows the video without debanding');
+            return;
+        }
+        if (!onScreen)
+            return;
         // Video this script can't handle: play it undebanded and pick up again
         // when that changes (not an error that stops retrying)
         const skip = skipReason();
@@ -2392,19 +2487,22 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         canvas.style.display = 'block';
         try {
             const t0 = performance.now();
-            debander.render(video, settings);
+            debander.render(video, settings, MATRICES[settings.matrix] || MATRICES[streamColor().matrix]);
             const t1 = performance.now();
             stats.count++;
             stats.cpu += t1 - t0;
-            if (t1 - stats.since >= 1000) {
-                if (panel && panel.root.style.display !== 'none') {
-                    const rate = stats.count * 1000 / (t1 - stats.since);
-                    const gap = stats.count > 1 ? (t1 - stats.since) / stats.count : 0;
-                    setStatus(`${debander.w}x${debander.h}, ${debander.description}, ` +
-                              `${perDisplayFrame ? 'per display frame' : 'per video frame'}: ` +
-                              `${rate.toFixed(1)} renders/s, ${(stats.cpu / stats.count).toFixed(2)} ms CPU each, ` +
-                              `${gap.toFixed(1)} ms apart`);
-                }
+            const working = `Debanding ${debander.w}×${debander.h}`;
+            if (video.paused) {
+                setStatus(`${working} on ${debander.api}, paused`, debander.description);
+                stats.count = stats.cpu = 0;
+                stats.since = t1;
+            } else if (t1 - stats.since >= 1000 || !status.startsWith(working) || status.endsWith('paused')) {
+                const rate = stats.count * 1000 / (t1 - stats.since);
+                // After a pause or a switch the rate isn't known for a second
+                const known = t1 - stats.since >= 1000 && t1 - stats.since < 2000;
+                setStatus(`${working}${known ? ` at ${rate.toFixed(0)} fps` : ''} on ${debander.api}`,
+                          `${debander.description}, drawn per ${perDisplayFrame ? 'display' : 'video'} frame, ` +
+                          `${(stats.cpu / stats.count).toFixed(2)} ms of CPU time each`);
                 stats.count = 0;
                 stats.cpu = 0;
                 stats.since = t1;
@@ -2413,6 +2511,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             if (debander.device)
                 return webgpuFailed(e.message);
             canvas.style.display = 'none';
+            if (debander.gl.isContextLost())
+                return; // its event sorts that out
             setStatus('Error: ' + e.message);
             console.error('[yt-deband]', e);
             debander = null;
@@ -2426,7 +2526,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             return;
         const button = document.createElement('button');
         button.className = 'ytp-button yt-deband-button';
-        button.title = 'Deband settings';
         button.textContent = 'DB';
         Object.assign(button.style, {
             font: 'bold 13px system-ui, sans-serif', textAlign: 'center', verticalAlign: 'top',
@@ -2436,6 +2535,16 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             togglePanel();
         });
         controls.prepend(button);
+        refreshPlayerButton();
+    }
+
+    // The button is dimmed while debanding is off
+    function refreshPlayerButton() {
+        for (const b of document.querySelectorAll('.yt-deband-button')) {
+            b.style.color = settings.enabled ? '' : 'rgba(255, 255, 255, 0.45)';
+            b.title = `Deband settings (${formatCombo(settings.hotkeyPanel)})${settings.enabled ? '' : ', debanding is off'}`;
+            b.setAttribute('aria-label', b.title);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2794,38 +2903,54 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             refreshPanel();
     }, true);
 
-    // The player's <video>. If YouTube renames the player's classes, the
-    // largest video on the page that has a picture, so debanding outlives
-    // the selectors (small ones are thumbnails' hover previews).
+    // The player's <video>. YouTube keeps the players of pages gone from in
+    // the document, hidden, such as a watch page's behind Shorts, so it is
+    // the largest one shown, or the first while none is. If YouTube renames
+    // the player's classes, the largest video on the page that has a picture,
+    // so debanding outlives the selectors (small ones are thumbnails' hover
+    // previews).
     function findVideo() {
-        const v = document.querySelector('video.html5-main-video') || document.querySelector('#movie_player video');
-        if (v)
-            return v;
-        let best = null, bestArea = 320 * 180;
-        for (const e of document.querySelectorAll('video')) {
-            const box = e.getBoundingClientRect();
-            const area = box.width * box.height;
-            if (e.readyState >= 1 && area >= bestArea) {
-                best = e;
-                bestArea = area;
+        const largest = (videos, minArea) => {
+            let best = null, bestArea = minArea;
+            for (const e of videos) {
+                const box = e.getBoundingClientRect();
+                const area = box.width * box.height;
+                if (area >= bestArea) {
+                    best = e;
+                    bestArea = area;
+                }
             }
-        }
-        return best;
+            return best;
+        };
+        const players = [...document.querySelectorAll('video.html5-main-video, #movie_player video')];
+        if (players.length)
+            return largest(players.filter((e) => !e.closest('#inline-preview-player')), 1) || players[0];
+        return largest([...document.querySelectorAll('video')].filter((e) => e.readyState >= 1), 320 * 180);
     }
 
     // YouTube is a single page app and may swap the <video> element
-    setInterval(() => {
-        ensurePlayerButton();
+    function followVideo() {
         const v = findVideo();
         if (v !== video) {
             if (v)
                 attach(v);
             else
                 detach();
+        } else if (contextLost) {
+            // The browser may not give the context back; try a new canvas
+            if (performance.now() - contextLost > 5000)
+                attach(video);
         } else if (video && !debander && !creating && settings.enabled && !status.startsWith('Error')) {
             createDebander();
         }
+    }
+    setInterval(() => {
+        ensurePlayerButton();
+        followVideo();
     }, 1000);
+    // A video starting to load or play needn't wait for that
+    for (const ev of ['loadedmetadata', 'playing'])
+        document.addEventListener(ev, followVideo, true);
 
     // ------------------------------------------------------------------
     // Ambient mode
@@ -3256,16 +3381,21 @@ void main() {
             codecPreferenceChanged();
         if ('quality' in values && video)
             video.dispatchEvent(new Event('yt-deband-quality', { bubbles: true }));
-        if ('enabled' in values || 'ambient' in values)
+        settingsChanged((key) => key in values);
+    }
+
+    // Puts settings changed here or in another tab into effect; changed(key)
+    // says whether one was. The codec and quality of the video playing only
+    // follow a change made here.
+    function settingsChanged(changed) {
+        if (changed('enabled') || changed('ambient'))
             refreshAmbient();
-        refreshPanel();
         // A canvas keeps its first context type, so a backend switch needs a
-        // new one. Picking a renderer also gives WebGPU another chance.
-        if ('backend' in values) {
-            webgpuBroken = false;
-            if (video)
-                attach(video);
-        }
+        // new one. Picking a renderer again also retries one that failed.
+        if (changed('backend') && video)
+            attach(video);
+        refreshPanel();
+        schedule();
         requestRender();
     }
 
@@ -3439,7 +3569,7 @@ void main() {
     --hover: rgba(255, 255, 255, 0.14); --text: #f1f1f1; --muted: #aaa; --accent: #3ea6ff;
     --ok: #2ba640; --warn: #f2a33a; --error: #ff6b63;
     display: flex; flex-direction: column; width: 340px; max-width: calc(100vw - 32px); max-height: calc(100vh - 88px);
-    overflow: hidden; background: rgba(28, 28, 28, 0.97); color: var(--text);
+    overflow: hidden; background: rgb(28, 28, 28); color: var(--text);
     border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
     font: 13px/1.4 Roboto, Arial, system-ui, sans-serif;
 }
@@ -3555,6 +3685,8 @@ a:hover { text-decoration: underline; }
 .key { flex: none; width: 128px; text-align: center; font-weight: 500; cursor: pointer; caret-color: transparent; }
 .key:focus { color: var(--accent); }
 
+.now { margin-top: 6px; color: var(--muted); font-size: 11.5px; }
+
 .status {
     display: flex; align-items: flex-start; gap: 8px; padding: 9px 14px; border-top: 1px solid var(--line);
     background: rgba(0, 0, 0, 0.25); color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere;
@@ -3565,6 +3697,8 @@ a:hover { text-decoration: underline; }
 .status.warn { color: var(--warn); }
 .status.error .dot { background: var(--error); }
 .status.error { color: var(--error); }
+.status.said { color: var(--text); }
+.status.said .dot { background: var(--accent); }
 `;
 
     // Upper ends of the sliders where mpv's range is far wider than useful;
@@ -3672,6 +3806,8 @@ a:hover { text-decoration: underline; }
                     if (!combo)
                         return;
                     e.target.blur();
+                    if (combo === settings[key === 'hotkeyToggle' ? 'hotkeyPanel' : 'hotkeyToggle'])
+                        return say(`${formatCombo(combo)} is already the other shortcut; pick another`);
                     applySetting(key, combo);
                 },
             });
@@ -3681,20 +3817,40 @@ a:hover { text-decoration: underline; }
             };
             return input;
         };
+        // Makes a group of buttons with one selected a single Tab stop, whose
+        // arrow keys pick the next or previous one. Returns what selects one.
+        const oneOf = (buttons, attribute) => {
+            for (const b of buttons) {
+                b.addEventListener('keydown', (e) => {
+                    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+                    if (!step)
+                        return;
+                    e.preventDefault();
+                    const next = buttons[(buttons.indexOf(b) + step + buttons.length) % buttons.length];
+                    next.focus();
+                    next.click();
+                });
+            }
+            return (selected) => buttons.forEach((b, i) => {
+                b.setAttribute(attribute, i === selected);
+                b.tabIndex = i === Math.max(selected, 0) ? 0 : -1;
+            });
+        };
         // A button per option, the selected one highlighted, with what it
         // does written underneath
-        const choice = (key, options) => {
+        const choice = (key, title, options) => {
             const buttons = options.map(([v, text, about]) => el('button', {
                 type: 'button', role: 'radio', textContent: text, title: about,
                 onclick: () => applySetting(key, v),
             }));
             const about = el('div', { className: 'about' });
-            const root = el('div', null, el('div', { className: 'seg', role: 'radiogroup' }, ...buttons), about);
-            root.refresh = (value) => options.forEach(([v, , text], i) => {
-                buttons[i].setAttribute('aria-checked', v === value);
-                if (v === value)
-                    about.textContent = text;
-            });
+            const root = el('div', null, el('div', { className: 'seg', role: 'radiogroup', 'aria-label': title }, ...buttons), about);
+            const select = oneOf(buttons, 'aria-checked');
+            root.refresh = (value) => {
+                const i = options.findIndex(([v]) => v === value);
+                select(i);
+                about.textContent = i < 0 ? '' : options[i][2];
+            };
             return root;
         };
         // The preset list, with Delete for the user's own presets and what the
@@ -3709,7 +3865,7 @@ a:hover { text-decoration: underline; }
                 const active = activePreset();
                 if (customPresets.includes(active)) {
                     deletePreset(active.name);
-                    setStatus(`Deleted preset ${active.name}`);
+                    say(`Deleted preset ${active.name}`);
                 }
             });
             const about = el('div', { className: 'about' });
@@ -3804,7 +3960,7 @@ a:hover { text-decoration: underline; }
 
         const inputs = {
             enabled,
-            algo: choice('algo', [
+            algo: choice('algo', 'Mode', [
                 ['gpu-next', 'gpu-next', 'mpv\'s default: vo=gpu-next debanding (libplacebo).'],
                 ['gpu', 'gpu', 'mpv\'s older vo=gpu debanding shader.'],
                 ['fast', 'Fast', 'For weak GPUs: gpu-next in a single pass, a fraction of the GPU work, nearly the same result.'],
@@ -3816,7 +3972,7 @@ a:hover { text-decoration: underline; }
             range: param('range', 'Range'),
             grain: param('grain', 'Grain'),
             split: toggle('split'),
-            chroma: choice('chroma', [
+            chroma: choice('chroma', 'Chroma upscaling', [
                 ['browser', 'Browser', 'The browser\'s own chroma upscaling, usually bilinear: color bleeds a little over sharp edges.'],
                 ['cfl', 'CfL', 'Chroma from Luma prediction: sharper color edges, as with mpv\'s CfL_Prediction.glsl.'],
                 ['cfl-lite', 'CfL Lite', 'CfL_Prediction_Lite.glsl: fewer samples and no smoothing pass. A bit cheaper.'],
@@ -3828,20 +3984,21 @@ a:hover { text-decoration: underline; }
                 ['h264', 'H.264', 'Decoded by the GPU nearly everywhere, but YouTube usually offers it only up to 1080p, and it takes the most data.'],
             ]),
             quality: qualityPicker(),
-            matrix: choice('matrix', [
+            matrix: choice('matrix', 'YCbCr matrix', [
+                ['auto', 'Auto', 'The one the browser converts this video with: BT.709 for nearly all of YouTube, BT.601 for some SD videos.'],
                 ['709', 'BT.709', 'The matrix of HD video, and of most video on YouTube.'],
-                ['601', 'BT.601', 'For SD videos encoded as BT.601, which need it for exact colors.'],
+                ['601', 'BT.601', 'The matrix of some SD videos.'],
             ]),
             snap: toggle('snap'),
             dither: toggle('dither'),
             ambient: toggle('ambient'),
-            backend: choice('backend', [
-                ['auto', 'Auto', 'WebGPU where the browser has it, otherwise WebGL2, otherwise WebGL1.'],
-                ['webgpu', 'WebGPU', 'Imports the video frame directly instead of uploading a copy of it.'],
-                ['webgl2', 'WebGL2', 'Uploads a copy of each frame. Pick it if WebGPU misbehaves.'],
+            backend: choice('backend', 'Renderer', [
+                ['auto', 'Auto', 'WebGL2 where the browser has it, otherwise WebGL1.'],
+                ['webgl2', 'WebGL2', 'Copies each frame, then debands the copy. What Auto uses in most browsers.'],
                 ['webgl1', 'WebGL1', 'For browsers without WebGL2, such as Tor Browser and Mullvad Browser.'],
+                ['webgpu', 'WebGPU', 'Reads frames straight from the decoder. In Brave this could flash a line across the video now and then.'],
             ]),
-            precision: choice('precision', [
+            precision: choice('precision', 'Upload format', [
                 ['byte', '8-bit', 'RGBA8: the cheapest upload. Browsers already hand over the frame as 8-bit RGB, so it loses nothing.'],
                 ['half', 'Half float', 'RGBA16F: more memory traffic for no gain, since the frame arrives as 8-bit RGB. In Firefox it even rounds luma slightly worse.'],
             ]),
@@ -3859,12 +4016,12 @@ a:hover { text-decoration: underline; }
         const saveAsPreset = () => {
             const name = presetName.value.trim();
             if (!name)
-                return setStatus('Type a name for the preset first');
+                return say('Type a name for the preset first');
             if (FACTORY_PRESETS.some((p) => sameName(p.name, name)))
-                return setStatus(`${name} is a built-in preset; pick another name`);
+                return say(`${name} is a built-in preset; pick another name`);
             const replaced = savePreset(name);
             presetName.value = '';
-            setStatus(`${replaced ? 'Updated' : 'Saved'} preset ${name}`);
+            say(`${replaced ? 'Updated' : 'Saved'} preset ${name}`);
         };
         const saveButton = button('Save', saveAsPreset);
         saveButton.title = 'Save the four values above as a preset; an existing name of yours is updated';
@@ -3894,8 +4051,11 @@ a:hover { text-decoration: underline; }
         }, 'danger');
         reset.title = 'Every setting back to its default; your presets and the panel\'s position stay';
 
+        // What the renderer is doing
+        const now = el('div', { className: 'now' });
+
         const pages = {
-            deband: el('div', null,
+            deband: el('div', { role: 'tabpanel', 'aria-label': 'Deband' },
                 group('Mode', false, inputs.algo),
                 group('Preset', false, inputs.preset),
                 group('Parameters', false,
@@ -3903,7 +4063,7 @@ a:hover { text-decoration: underline; }
                     el('div', { className: 'row', style: { marginTop: '10px' } }, presetName, saveButton)),
                 group(null, false,
                     line('Split compare', 'Left half original, right half debanded', inputs.split))),
-            picture: el('div', null,
+            picture: el('div', { role: 'tabpanel', 'aria-label': 'Picture' },
                 group('Codec', false, inputs.codec),
                 group('Quality', false, inputs.quality),
                 group('Chroma upscaling', true, inputs.chroma),
@@ -3913,8 +4073,8 @@ a:hover { text-decoration: underline; }
                     line('Dither', 'Dither the output down to 8 bits, as mpv does.', inputs.dither)),
                 group('Ambient mode', false,
                     line('Smooth Ambient mode', 'Redraw the glow YouTube\'s Ambient mode puts around the player smoothly and dithered, without its banding. Follows the on/off switch.', inputs.ambient))),
-            advanced: el('div', null,
-                group('Renderer', false, inputs.backend),
+            advanced: el('div', { role: 'tabpanel', 'aria-label': 'Advanced' },
+                group('Renderer', false, inputs.backend, now),
                 group('Upload format', true, inputs.precision),
                 group('Shortcuts', false,
                     line('Toggle debanding', 'Turns debanding on and off', inputs.hotkeyToggle),
@@ -3924,11 +4084,11 @@ a:hover { text-decoration: underline; }
                     mpvText,
                     el('div', { className: 'row end' },
                         el('span', { className: 'desc', style: { flex: '1', marginTop: '0' }, textContent: 'Paste your whole mpv.conf, some lines or flags.' }),
-                        button('Apply', () => setStatus(parseMpvOptions(mpvText.value)), 'primary'))),
+                        button('Apply', () => say(parseMpvOptions(mpvText.value)), 'primary'))),
                 group(null, false, el('div', { className: 'row' }, reset)),
                 group('About', false,
                     el('div', { className: 'desc', style: { marginTop: '0' } },
-                        `YouTube Deband ${VERSION} by Pagal3 · `,
+                        `YouTube Deband ${VERSION} · `,
                         el('a', { href: 'https://github.com/Pagal3/youtube-deband', target: '_blank', rel: 'noopener', textContent: 'GitHub' })))),
         };
         const tabNames = [['deband', 'Deband'], ['picture', 'Picture'], ['advanced', 'Advanced']];
@@ -3937,21 +4097,38 @@ a:hover { text-decoration: underline; }
             onclick: () => showTab(id),
         }));
         const body = el('div', { className: 'body' }, ...Object.values(pages));
+        const selectTab = oneOf(tabs, 'aria-selected');
         const showTab = (id) => {
-            tabNames.forEach(([t], i) => {
-                tabs[i].setAttribute('aria-selected', t === id);
+            selectTab(tabNames.findIndex(([t]) => t === id));
+            for (const [t] of tabNames)
                 pages[t].hidden = t !== id;
-            });
             body.scrollTop = 0;
         };
         showTab('deband');
 
         const statusText = el('span');
         const statusEl = el('div', { className: 'status' }, el('span', { className: 'dot' }), statusText);
-        const showStatus = (text) => {
-            statusText.textContent = text || 'Waiting for a video';
-            statusEl.className = 'status ' + (text.startsWith('Error') ? 'error' : text.startsWith('Skipped') ? 'warn'
-                : settings.enabled && debander ? 'ok' : '');
+        // An answer to something done in the panel stands in for the status
+        // for a while, which changes every second while a video plays
+        let answered = null;
+        const say = (text) => {
+            clearTimeout(answered);
+            answered = setTimeout(() => {
+                answered = null;
+                showStatus();
+            }, Math.max(4000, text.length * 60));
+            statusText.textContent = text;
+            statusEl.className = 'status said';
+        };
+        const showStatus = () => {
+            const on = settings.enabled;
+            now.textContent = on && statusDetails ? `Now: ${statusDetails}.` : '';
+            now.hidden = !now.textContent;
+            if (answered)
+                return;
+            statusText.textContent = !on ? 'Off: the video plays as YouTube shows it' : status || 'Waiting for a video';
+            statusEl.className = 'status ' + (!on ? '' : status.startsWith('Error') ? 'error' : status.startsWith('Skipped') ? 'warn'
+                : debander && !status.startsWith('Paused') ? 'ok' : '');
         };
 
         const box = el('div', { className: 'panel' },
@@ -3990,13 +4167,14 @@ a:hover { text-decoration: underline; }
     }
 
     function refreshPanel() {
+        refreshPlayerButton();
         if (!panel)
             return;
         for (const [key, input] of Object.entries(panel.inputs))
             input.refresh(settings[key]);
         panel.advice.refresh();
         panel.box.classList.toggle('fast', settings.algo === 'fast' || settings.algo === 'fastest');
-        panel.showStatus(status);
+        panel.showStatus();
     }
 
     function togglePanel(show) {
@@ -4086,8 +4264,13 @@ a:hover { text-decoration: underline; }
         header.addEventListener('pointercancel', end);
     }
 
-    // Keep the panel on screen when the window shrinks or goes fullscreen
+    // Keep the panel on screen when the window shrinks, and in or out of the
+    // fullscreen element with the player
     window.addEventListener('resize', () => placePanel());
+    document.addEventListener('fullscreenchange', () => {
+        if (panel && panel.root.style.display !== 'none')
+            togglePanel(true);
+    });
 
     // Hotkeys are stored as the combination the browser reports, e.g.
     // "Ctrl+Alt+d". Matching what was recorded keeps them working where e.key
@@ -4123,6 +4306,7 @@ a:hover { text-decoration: underline; }
             return;
         if (combo === settings.hotkeyToggle) {
             applySetting('enabled', !settings.enabled);
+            showToast(`Debanding ${settings.enabled ? 'on' : 'off'}`);
         } else if (combo === settings.hotkeyPanel) {
             togglePanel();
         } else {

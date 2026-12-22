@@ -1,7 +1,7 @@
 # YouTube Deband
 
 A userscript that removes color banding from YouTube video in the browser, using
-WebGPU and WebGL ports of [mpv](https://mpv.io/)'s deband shaders with mpv's own
+WebGL and WebGPU ports of [mpv](https://mpv.io/)'s deband shaders with mpv's own
 parameters.
 
 ![Original vs debanded, desert sky, with a contrast-boosted row below](docs/deband-sky.png)
@@ -18,7 +18,7 @@ The bottom row stretches the contrast 5× so the steps show on any screen. YouTu
 - Optional **CfL** chroma upscaling, ported from the shaders mpv users load
 - Switching the video between YouTube's **AV1**, **VP9** and **H.264** streams,
   and a preferred codec and quality for every video
-- Renders with WebGPU, WebGL2 or WebGL1, so it also runs in Tor and Mullvad Browser
+- Renders with WebGL2, WebGL1 or WebGPU, so it also runs in Tor and Mullvad Browser
 - A settings panel in the player and a split-screen comparison view
 
 **Contents:** [Install](#install) · [Usage](#usage) · [Comparison](#comparison) ·
@@ -41,7 +41,9 @@ The bottom row stretches the contrast 5× so the steps show on any screen. YouTu
 | **Ctrl+Alt+D**                    | Toggle debanding         |
 | **Ctrl+Alt+B** or the **DB** button in the player's control bar | Open the settings panel |
 
-Both shortcuts can be re-recorded on the panel's **Advanced** tab.
+Toggling shows a short message over the player, since the change can be hard
+to see, and the DB button is dimmed while debanding is off. Both shortcuts can
+be re-recorded on the panel's **Advanced** tab.
 
 ### Settings panel
 
@@ -56,7 +58,7 @@ The panel has three tabs:
 - **Deband**: the mode, presets, the four parameters and the split-screen
   comparison
 - **Picture**: the video codec, the preferred quality, chroma upscaling, the
-  YCbCr matrix (709/601), luma snapping, output dithering and smoothing
+  YCbCr matrix, luma snapping, output dithering and smoothing
   Ambient mode
 - **Advanced**: the renderer, upload precision, shortcuts, importing mpv
   options and resetting
@@ -64,7 +66,12 @@ The panel has three tabs:
 The switch in its title bar turns debanding on and off, and Esc closes it.
 Drag the panel by its title bar to move it (it remembers where);
 double-click the title bar to put it back. Settings that Fast and Fastest
-don't use are dimmed while one of them is picked.
+don't use are dimmed while one of them is picked. Changes apply to every open
+YouTube tab at once, except that a preferred codec or quality leaves the
+videos already playing in other tabs alone.
+
+The line at the bottom says what is being debanded and how fast; the Advanced
+tab adds the details under **Renderer**.
 
 | Setting          | Default    | mpv option                           |
 |------------------|------------|--------------------------------------|
@@ -197,6 +204,8 @@ debanding takes about a quarter of Fast's GPU time at the default settings and
 a third at 4 iterations. What remains is mostly the browser copying each video
 frame for WebGL or WebGPU, which every mode pays: with default settings the
 GPU was 13.5% busy in Fastest and 15.4% in Fast, of which 11.4% was the copy.
+Those figures are from before 1.17.0 made the copy cheaper on WebGL; it hasn't
+been measured on an integrated GPU since.
 If video still stutters in Fastest, pick 720p in YouTube's quality menu, which
 more than halves both, and check that the browser decodes video in hardware.
 
@@ -312,23 +321,32 @@ large glow is rendered at up to 4 megapixels and scaled up by the browser.
 ## Renderers
 
 **Renderer** on the Advanced tab picks the graphics API. **Auto** (the
-default) uses WebGPU where the browser has it, otherwise WebGL2, otherwise
-WebGL1.
+default) uses WebGL2, or WebGL1 where the browser has no WebGL2.
 
+- WebGL copies each video frame into a texture and debands the copy. The copy
+  is made in the one form Chromium can do straight from the decoded frame on
+  the GPU; the other forms took about twice the GPU work on an RTX 3060.
 - The WebGPU renderer runs the same passes with the shaders ported to WGSL.
   Given the same frame, gpu-next and CfL produce the same pixels as on WebGL2.
   gpu, Fast and Fastest differ by a code value or two in places, because their
   random numbers come from float hashes that round differently on each API.
-- WebGPU imports the video frame as an external texture instead of uploading
-  a copy. Where a browser can't import video it copies the frame like WebGL2
-  does (in the format set under **Upload**), which costs more.
-- If WebGPU fails while rendering, Auto switches to WebGL until the page is
-  reloaded or a renderer is picked in the panel. If the GPU device is lost
-  (a driver reset, say), it sets up again.
+- WebGPU imports the video frame as an external texture instead of copying
+  it. Where a browser can't import video it copies the frame like WebGL2 does
+  (in the format set under **Upload format**).
+- WebGL2 is also the lighter one since 1.17.0 made its copy cheaper: in Edge on
+  an RTX 3060 at 1080p60, WebGPU took about 17% more GPU work in gpu-next and
+  85% more in Fast. Other GPUs may differ.
+- Auto used to prefer WebGPU, but in Brave a vertical line would flash across
+  the video for a single frame now and then, and that hasn't been seen on
+  WebGL2. The likely cause is WebGPU reading a frame before the decoder has
+  finished it, though that isn't confirmed.
+- If the browser takes the GPU away (a driver reset, say), the renderer is set
+  up again. If WebGPU fails while rendering, the panel says so, and picking
+  Auto goes back to WebGL.
 
-On an NVIDIA Ampere GPU at 720p, both renderers take a few hundredths of a
-millisecond of CPU time per frame and a fraction of a millisecond end to end,
-with WebGL2 slightly ahead. If WebGPU misbehaves on your system, pick WebGL2.
+Nothing is drawn while debanding is off, while the player is scrolled out of
+view, or while the video plays in the browser's own picture-in-picture window
+(which shows it without debanding).
 
 ## Compatibility
 
@@ -342,9 +360,8 @@ with WebGL2 slightly ahead. If WebGPU misbehaves on your system, pick WebGL2.
 | Tor / Mullvad Browser           | WebGL1 fallback; fingerprinting protection limits video to 1080p |
 | WebGL disabled (NoScript, safest security level) | Not supported; the video plays normally        |
 
-Auto renders with WebGPU in Chrome and Edge 113+, Safari 26+ and Firefox 141+
-on Windows, and with WebGL elsewhere. WebGPU has only been tested in
-Chromium; in other browsers the script falls back to WebGL if it fails.
+WebGPU, if you pick it, needs Chrome or Edge 113+, Safari 26+ or Firefox 141+
+on Windows, and has only been tested in Chromium.
 
 ### Userscript managers
 
@@ -358,7 +375,8 @@ data resets them.
 Watch pages, theater mode, fullscreen and embeds (including
 youtube-nocookie.com). YouTube Music is excluded. Shorts work, their Ambient
 mode included (tried in Edge). m.youtube.com is untested, and on mobile there
-is no DB button. Codec switching and the
+is no DB button. Live chat is left out, so the shortcuts don't work while it
+has the focus. Codec switching and the
 preferred quality are untested in embeds.
 
 ### Videos it skips
@@ -375,8 +393,10 @@ It shows a notice, and the video plays undebanded:
   (`VideoFrame`).
 - Resolutions above the browser's texture limit.
 
-SD videos encoded as BT.601 need the matrix set to 601 on the Picture tab for
-exact colors. 4K and higher work, but the cost grows with resolution.
+Some SD videos are encoded as BT.601 rather than BT.709. The script asks the
+browser which one it converts a video with, which needs WebCodecs too; without it, set
+**YCbCr matrix** to BT.601 on the Picture tab for those. 4K and higher work,
+but the cost grows with resolution.
 
 ## How it works
 
