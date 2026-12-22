@@ -50,7 +50,7 @@ be re-recorded on the panel's **Advanced** tab.
 <p>
   <img src="docs/panel-deband.png" width="270" align="top" alt="Settings panel, Deband tab: mode, preset, the four parameters and split compare">
   <img src="docs/panel-picture.png" width="270" align="top" alt="Settings panel, Picture tab: codec, quality, chroma upscaling, YCbCr matrix, luma snapping, dither and Smooth Ambient mode">
-  <img src="docs/panel-advanced.png" width="270" align="top" alt="Settings panel, Advanced tab: renderer, upload format, shortcuts, import from mpv and reset">
+  <img src="docs/panel-advanced.png" width="270" align="top" alt="Settings panel, Advanced tab: renderer, shortcuts, import from mpv and reset">
 </p>
 
 The panel has three tabs:
@@ -60,8 +60,7 @@ The panel has three tabs:
 - **Picture**: the video codec, the preferred quality, chroma upscaling, the
   YCbCr matrix, luma snapping, output dithering and smoothing
   Ambient mode
-- **Advanced**: the renderer, upload precision, shortcuts, importing mpv
-  options and resetting
+- **Advanced**: the renderer, shortcuts, importing mpv options and resetting
 
 The switch in its title bar turns debanding on and off, and Esc closes it.
 Drag the panel by its title bar to move it (it remembers where);
@@ -171,8 +170,6 @@ of the settings panel. It runs the gpu-next algorithm with the same
 parameters, but in one pass straight from the video frame instead of four:
 
 - no intermediate textures and no float textures or WebGL extensions
-- always uploads the frame as 8-bit RGBA, the cheapest upload (WebGPU imports
-  it instead)
 - a cheap float hash instead of the pcg3d generator, which is slow on
   WebGL1, where it is emulated without integers
 - shaders are only compiled for the mode in use
@@ -331,8 +328,7 @@ default) uses WebGL2, or WebGL1 where the browser has no WebGL2.
   gpu, Fast and Fastest differ by a code value or two in places, because their
   random numbers come from float hashes that round differently on each API.
 - WebGPU imports the video frame as an external texture instead of copying
-  it. Where a browser can't import video it copies the frame like WebGL2 does
-  (in the format set under **Upload format**).
+  it. Where a browser can't import video it copies the frame like WebGL2 does.
 - WebGL2 is also the lighter one since 1.17.0 made its copy cheaper: in Edge on
   an RTX 3060 at 1080p60, WebGPU took about 17% more GPU work in gpu-next and
   85% more in Fast. Other GPUs may differ.

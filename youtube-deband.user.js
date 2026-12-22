@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.17.0
+// @version      1.17.1
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -65,7 +65,7 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.17.0'; // keep in sync with @version
+    const VERSION = '1.17.1'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
@@ -80,8 +80,6 @@
         matrix: 'auto',     // YCbCr matrix the browser used to make RGB: 'auto' (ask it) | '709' | '601'
         snap: true,         // round the recovered luma to the 8-bit code grid
         dither: true,       // dither the output down to 8 bits like mpv does
-        precision: 'byte',  // video upload format: 'byte' (RGBA8) | 'half' (RGBA16F); WebGL2 and WebGPU copies.
-                            // Browsers hand over the frame as 8-bit RGB, so RGBA16F gains nothing
         backend: 'auto',    // 'auto' (WebGL2, or WebGL1 without it) | 'webgl2' | 'webgl1' | 'webgpu'
         codec: 'auto',      // video codec to steer YouTube to: 'auto' (its own pick) | 'av1' | 'vp9' | 'h264'
         quality: 'auto',    // quality to play videos in: 'auto' (YouTube's pick) | 'highest' | a QUALITIES level
@@ -123,10 +121,6 @@
     function loadSettings() {
         try {
             const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
-            // Before revision 1 Half float was the default upload format, so
-            // nearly every saved copy holds it; it gains nothing, so move off it
-            if (!(saved.revision >= 1))
-                saved.precision = 'byte';
             // Before revision 2 the matrix was BT.709 unless set by hand
             if (!(saved.revision >= 2) && saved.matrix === '709')
                 saved.matrix = 'auto';
@@ -1369,7 +1363,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.frame = 0;
             this.w = 0;
             this.h = 0;
-            this.uploadFormat = null;
             this.fast = false;
             this.fastest = false;
             this.chroma = 'browser';
@@ -1450,7 +1443,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         get description() {
             return `${this.api}, ` +
                    `${this.fastest ? 'half resolution pass' : this.fast ? 'single pass' : (this.packed ? 'packed 16-bit' : 'float') + ' planes'}, ` +
-                   `${this.uploadFormat === 'half' ? 'RGBA16F' : 'RGBA8'} upload` + CHROMA_DESCRIPTION[this.chroma];
+                   'RGBA8 upload' + CHROMA_DESCRIPTION[this.chroma];
         }
 
         prog(name) {
@@ -1535,8 +1528,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             const gl = this.gl;
             const fastest = s.algo === 'fastest';
             const fast = s.algo === 'fast' || fastest;
-            // The Fast modes take the cheapest upload
-            const precision = this.webgl2 && !fast ? s.precision : 'byte';
             // Snapped luma is exactly on the 8-bit grid, so an 8-bit plane
             // holds it losslessly with half the memory traffic. Not for the
             // legacy shader: it filters luma bilinearly, and 8-bit textures
@@ -1545,7 +1536,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             const yFormat = fast ? null : s.snap && s.algo !== 'gpu' ? gl.R8 : gl.R16F;
             // CfL works on the planes, which the Fast modes don't make
             const chroma = !fast && (s.chroma === 'cfl' || s.chroma === 'cfl-lite') ? s.chroma : 'browser';
-            if (w === this.w && h === this.h && precision === this.uploadFormat && yFormat === this.yFormat &&
+            if (w === this.w && h === this.h && yFormat === this.yFormat &&
                 chroma === this.chroma && fastest === this.fastest)
                 return;
             for (const t of this.textures) gl.deleteTexture(t);
@@ -1574,7 +1565,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.canvas.height = h;
             this.w = w;
             this.h = h;
-            this.uploadFormat = precision;
             this.yFormat = yFormat;
             this.fast = fast;
             this.fastest = fastest;
@@ -1586,17 +1576,15 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         // texSubImage2D into a texture allocated once: only then does Chromium
         // copy the video straight into the texture. With a sized format, a
         // given size or texSubImage2D it goes through copies in between, at
-        // about twice the GPU time.
+        // about twice the GPU time. 8 bits lose nothing: browsers convert the
+        // frame to 8-bit RGB first, so a half float texture gets the same values.
         upload(video) {
             const gl = this.gl;
             gl.bindTexture(gl.TEXTURE_2D, this.src);
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
             gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-            if (this.uploadFormat === 'half')
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video);
-            else
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
         }
 
         // inputs: [uniform name, texture, linear filtering]
@@ -1626,14 +1614,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             if (this.checkUpload) {
                 this.checkUpload = false;
                 const err = gl.getError();
-                if (err !== gl.NO_ERROR) {
-                    if (this.uploadFormat === 'half') {
-                        // Fall back to an 8-bit upload
-                        s.precision = 'byte';
-                        return this.render(video, s, k);
-                    }
+                if (err !== gl.NO_ERROR)
                     throw new Error('Video upload failed (GL error ' + err + ')');
-                }
             }
 
             gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
@@ -1806,7 +1788,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
         get description() {
             return `WebGPU, ${this.fastest ? 'half resolution pass' : this.fast ? 'single pass' : 'float planes'}, ` +
-                   (this.external ? 'imported video' : `${this.copyFormat === 'rgba16float' ? 'RGBA16F' : 'RGBA8'} copy`) +
+                   (this.external ? 'imported video' : 'RGBA8 copy') +
                    CHROMA_DESCRIPTION[this.chroma];
         }
 
@@ -1859,8 +1841,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         resize(w, h, s) {
             const fastest = s.algo === 'fastest';
             const fast = s.algo === 'fast' || fastest;
-            // A copied frame is uploaded as in WebGL2
-            const copyFormat = this.external ? null : s.precision === 'half' && !fast ? 'rgba16float' : 'rgba8unorm';
+            // An imported frame needs no texture to copy it into
+            const copyFormat = this.external ? null : 'rgba8unorm';
             const yFormat = fast ? null : s.snap && s.algo !== 'gpu' ? 'r8unorm' : 'r16float';
             const chroma = !fast && (s.chroma === 'cfl' || s.chroma === 'cfl-lite') ? s.chroma : 'browser';
             if (w === this.w && h === this.h && copyFormat === this.copyFormat && yFormat === this.yFormat &&
@@ -3998,10 +3980,6 @@ a:hover { text-decoration: underline; }
                 ['webgl1', 'WebGL1', 'For browsers without WebGL2, such as Tor Browser and Mullvad Browser.'],
                 ['webgpu', 'WebGPU', 'Reads frames straight from the decoder. In Brave this could flash a line across the video now and then.'],
             ]),
-            precision: choice('precision', 'Upload format', [
-                ['byte', '8-bit', 'RGBA8: the cheapest upload. Browsers already hand over the frame as 8-bit RGB, so it loses nothing.'],
-                ['half', 'Half float', 'RGBA16F: more memory traffic for no gain, since the frame arrives as 8-bit RGB. In Firefox it even rounds luma slightly worse.'],
-            ]),
             hotkeyToggle: hotkey('hotkeyToggle'),
             hotkeyPanel: hotkey('hotkeyPanel'),
         };
@@ -4075,7 +4053,6 @@ a:hover { text-decoration: underline; }
                     line('Smooth Ambient mode', 'Redraw the glow YouTube\'s Ambient mode puts around the player smoothly and dithered, without its banding. Follows the on/off switch.', inputs.ambient))),
             advanced: el('div', { role: 'tabpanel', 'aria-label': 'Advanced' },
                 group('Renderer', false, inputs.backend, now),
-                group('Upload format', true, inputs.precision),
                 group('Shortcuts', false,
                     line('Toggle debanding', 'Turns debanding on and off', inputs.hotkeyToggle),
                     line('Open this panel', 'Shows and hides these settings', inputs.hotkeyPanel),
