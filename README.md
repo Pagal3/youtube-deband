@@ -43,7 +43,8 @@ The bottom row stretches the contrast 5× so the steps show on any screen. YouTu
 
 Toggling shows a short message over the player, since the change can be hard
 to see, and the DB button is dimmed while debanding is off. Both shortcuts can
-be re-recorded on the panel's **Advanced** tab.
+be re-recorded on the panel's **Advanced** tab. They also work on Cyrillic,
+Greek and other non-Latin keyboard layouts, by the place of the key.
 
 ### Settings panel
 
@@ -60,7 +61,8 @@ The panel has three tabs:
 - **Picture**: the video codec, the preferred quality, chroma upscaling, the
   YCbCr matrix, luma snapping, output dithering and smoothing
   Ambient mode
-- **Advanced**: the renderer, shortcuts, importing mpv options and resetting
+- **Advanced**: the renderer, shortcuts, importing and copying mpv options, and
+  resetting
 
 The switch in its title bar turns debanding on and off, and Esc closes it.
 Drag the panel by its title bar to move it (it remembers where);
@@ -71,6 +73,10 @@ videos already playing in other tabs alone.
 
 The line at the bottom says what is being debanded and how fast; the Advanced
 tab adds the details under **Renderer**.
+
+If the GPU can't keep up with a video for 5 seconds, a message over the page
+says so and offers the next lighter [mode](#modes). **Not now** stops it for
+the mode you're in; the Deband tab goes on saying so while it lasts.
 
 | Setting          | Default    | mpv option                           |
 |------------------|------------|--------------------------------------|
@@ -142,6 +148,13 @@ files.
 set it at the top level and turn debanding back on in an auto profile, for
 example one for network streams, which is what YouTube is.
 
+### Copying to mpv
+
+**Copy for mpv** on the Advanced tab copies the settings in effect as
+`mpv.conf` lines, with your presets as profiles. **Import from mpv** reads them
+back, so it also works as a backup or for moving to another browser. Fast and
+Fastest are copied as `vo=gpu-next`.
+
 ## Comparison
 
 Each image shows the same part of one frame of YouTube's 1080p stream of
@@ -169,7 +182,7 @@ the fewest bits there:
 | **gpu-next** | libplacebo's `pl_shader_deband()`, mpv's default | Most systems (the default)       |
 | **gpu**      | mpv's legacy `pass_sample_deband()`         | Matching mpv's `vo=gpu`               |
 | **Fast**     | gpu-next cut down to a single pass          | Weak GPUs                             |
-| **Fastest**  | Fast worked out at half resolution          | Laptop integrated graphics            |
+| **Fastest**  | Fast's changes alone, on a small overlay    | The weakest GPUs, laptops             |
 
 - **gpu-next** ports [libplacebo](https://code.videolan.org/videolan/libplacebo)'s
   `pl_shader_deband()`
@@ -201,26 +214,33 @@ WebGL2, and a twentieth on WebGL1.
 ### Fastest
 
 If Fast still stutters, as it can on laptop integrated graphics, click
-**Fastest**. It runs Fast's debanding on a grid of half the resolution, one
-point per 2×2 block of pixels, and adds the change it makes there to every
-pixel; grain and dither stay per pixel. That cuts the scattered texture
-fetches, most of Fast's cost, to a quarter.
+**Fastest**. The other modes redraw every video frame on a canvas. Fastest
+leaves the video to the browser and lays a small transparent canvas over it
+that holds only the changes debanding makes:
 
-Debanding changes a pixel by no more than the threshold and leaves edges
-alone, so working it out at half resolution loses little: Fastest removes
-about as much of the broad banding as gpu-next at the default settings, and
-90% of what Fast removes at 4 iterations, but leaves the finest, pixel-wide
-streaks, and its noise is softer.
+- It works on at most about half a megapixel (960×540 for 16:9), whatever the
+  video's resolution, and nothing is redrawn at full size.
+- The overlay updates 12 to 15 times a second instead of with every frame,
+  since handing the browser a new canvas costs more than drawing it.
+- The video never waits for it. When the GPU is busy the overlay updates less
+  often, and the video plays on.
+- [Ambient mode](#ambient-mode) smoothing renders fewer pixels too.
 
-On an AMD Ryzen 5000 series integrated GPU (Radeon Vega) at 1080p60, Fastest's
-debanding takes about a quarter of Fast's GPU time at the default settings and
-a third at 4 iterations. What remains is mostly the browser copying each video
-frame for WebGL or WebGPU, which every mode pays: with default settings the
-GPU was 13.5% busy in Fastest and 15.4% in Fast, of which 11.4% was the copy.
-Those figures are from before 1.17.0 made the copy cheaper on WebGL; it hasn't
-been measured on an integrated GPU since.
-If video still stutters in Fastest, pick 720p in YouTube's quality menu, which
-more than halves both, and check that the browser decodes video in hardware.
+It uses Fast's algorithm and parameters and removes about as much banding. In
+return the grain is coarser, 2×2 pixels at 1080p, and shadows are lifted and
+highlights lowered by half a code value (of 255), as an overlay can hardly
+darken what is nearly black. Black stays black.
+
+Measured in Edge on a GeForce RTX 3060, counting only what comes on top of
+plain playback, it takes half of Fast's GPU work at 1080p60. Compared with the
+half resolution pass that Fastest was before 1.19.0, it takes 56% less at
+1080p60, 74% less at 4K60 and about 20% less at 1080p30. In Firefox, Tor and
+Mullvad Browser it also no longer draws once per display refresh. It hasn't
+been measured on integrated graphics yet.
+
+If video still stutters in Fastest, the debanding isn't what holds it up: pick
+720p in YouTube's quality menu, and check that the browser decodes video in
+hardware.
 
 ## Chroma upscaling
 
@@ -341,7 +361,7 @@ default) uses WebGL2, or WebGL1 where the browser has no WebGL2.
   the GPU; the other forms took about twice the GPU work on an RTX 3060.
 - The WebGPU renderer runs the same passes with the shaders ported to WGSL.
   Given the same frame, gpu-next and CfL produce the same pixels as on WebGL2.
-  gpu, Fast and Fastest differ by a code value or two in places, because their
+  gpu and Fast differ by a code value or two in places, because their
   random numbers come from float hashes that round differently on each API.
 - WebGPU imports the video frame as an external texture instead of copying
   it. Where a browser can't import video it copies the frame like WebGL2 does.
@@ -352,13 +372,16 @@ default) uses WebGL2, or WebGL1 where the browser has no WebGL2.
   the video for a single frame now and then, and that hasn't been seen on
   WebGL2. The likely cause is WebGPU reading a frame before the decoder has
   finished it, though that isn't confirmed.
+- [Fastest](#fastest) always uses WebGL, also with WebGPU picked, which took
+  more GPU time for the same overlay.
 - If the browser takes the GPU away (a driver reset, say), the renderer is set
   up again. If WebGPU fails while rendering, the panel says so, and picking
   Auto goes back to WebGL.
 
 Nothing is drawn while debanding is off, while the player is scrolled out of
 view, or while the video plays in the browser's own picture-in-picture window
-(which shows it without debanding).
+(which shows it without debanding). Half a minute after debanding is turned
+off, its GPU memory is freed too.
 
 ## Compatibility
 
@@ -416,7 +439,8 @@ Like mpv, the script debands the Y and subsampled CbCr planes separately
 before color conversion. It undoes the browser's YCbCr→RGB conversion,
 rebuilds the planes, debands each one, converts back and draws on a canvas
 laid over the `<video>`. Toggling it swaps that canvas in and out, placed so
-the picture doesn't move.
+the picture doesn't move. In [Fastest](#fastest) that canvas is transparent and
+holds only the changes.
 
 ## License
 

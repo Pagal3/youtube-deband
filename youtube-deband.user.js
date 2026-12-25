@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.18.0
+// @version      1.19.0
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -39,7 +39,8 @@
  *             mpv's option mapping from video/out/vo_gpu_next.c
  *   gpu:      mpv video/out/gpu/video_shaders.c pass_sample_deband()
  *   fast:     gpu-next cut down to one pass over the RGB frame, for weak GPUs
- *   fastest:  fast worked out at half resolution, for integrated GPUs
+ *   fastest:  fast's change alone, worked out for blocks of pixels, on a
+ *             transparent canvas over the video; for the weakest GPUs
  *   CfL:      CfL_Prediction.glsl and CfL_Prediction_Lite.glsl from
  *             github.com/Artoriuz/glsl-chroma-from-luma-prediction (MIT,
  *             notice with the port)
@@ -65,12 +66,12 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.18.0'; // keep in sync with @version
+    const VERSION = '1.19.0'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
         enabled: true,
-        algo: 'gpu-next',   // 'gpu-next' (libplacebo) | 'gpu' (legacy mpv shader) | 'fast' (single pass) | 'fastest' (half resolution)
+        algo: 'gpu-next',   // 'gpu-next' (libplacebo) | 'gpu' (legacy mpv shader) | 'fast' (single pass) | 'fastest' (overlay)
         iterations: 1,      // --deband-iterations=<0..16>
         threshold: 48,      // --deband-threshold=<0..4096>
         range: 16,          // --deband-range=<1..64>
@@ -87,6 +88,7 @@
         hotkeyToggle: 'Ctrl+Alt+d',
         hotkeyPanel: 'Ctrl+Alt+b',
         split: false,       // left half original, right half debanded
+        hintsOff: '',       // modes not to offer a lighter one in, when they can't keep up
         revision: 2,        // of the saved settings, for one-time migrations in loadSettings
     };
     const LIMITS = {
@@ -606,47 +608,66 @@ void main() {
     FRAG = finish(rgb);
 }`;
 
-    // Fastest mode: Fast debanding the middle of each 2x2 block of the frame,
-    // a quarter of the pixels, and its change upscaled onto the frame. Most
-    // of Fast's cost is the scattered fetches, which miss the small caches of
-    // integrated GPUs. The change is at most the threshold per iteration, and
-    // none at edges, which differ by more, so upscaling it loses little: the
-    // debanding noise comes out softer and pixel-wide streaks stay. Grain and
-    // dither stay per pixel.
+    // Fastest mode: the browser goes on showing the video itself, and a small
+    // transparent canvas over it holds only the change Fast's debanding makes,
+    // worked out for blocks of the frame (2x2 pixels at 1080p). So nothing is
+    // drawn at the video's resolution, and as the video doesn't wait for the
+    // canvas, that needn't keep up with it (see OVERLAY_INTERVAL).
     //
-    // The half resolution pass starts from the block's average and stores
-    // the change in RGB, scaled and offset into an 8-bit texture (see
-    // fastestDeltaScale()). It samples the frame nearest like Fast: bilinear
-    // samples at the scattered positions would each touch up to four times
-    // the cache lines.
-    const FS_FASTEST_DELTA = YCC + FAST + `
-uniform float u_deltaScale;
-void main() {
-    vec2 q = floor(gl_FragCoord.xy);
-    vec2 pt = 1.0 / u_texSize;
-    vec2 pos = (2.0 * q + 1.0) * pt;
-    vec3 orig = rgb2ycc(0.25 * (TEX(u_src, pos - 0.5 * pt).rgb +
-                                TEX(u_src, pos + vec2(0.5, -0.5) * pt).rgb +
-                                TEX(u_src, pos + vec2(-0.5, 0.5) * pt).rgb +
-                                TEX(u_src, pos + 0.5 * pt).rgb));
-    FRAG = vec4(dycc2rgb(fastDeband(q, pos, orig) - orig) * u_deltaScale + 128.0 / 255.0, 1.0);
-}`;
-    // The frame plus the upscaled change, then grain on the result (YCbCr is
-    // affine in RGB, so converting it gives the debanded YCbCr)
-    const FS_FASTEST_FINAL = YCC + FAST + FINISH + `
-uniform sampler2D u_delta;
-uniform vec2 u_csize;
-uniform float u_deltaScale;
+    // The browser composites the canvas as c + (1 - a) * video in 8 bits, so
+    // the change is dithered to whole code values here, D, and made from the
+    // smallest alpha that can: a = m / 255 takes round(m * video) codes away
+    // and c puts back all but D of them. No change is fully transparent. For
+    // darkening, m * video is kept just over half a code, which comes out the
+    // same where the compositor rounds down instead, as Firefox's software one
+    // does.
+    //
+    // Brightening needs no alpha if c may exceed it (u_add). Firefox adds such
+    // a c as it is. Chromium does too, but drops it when it converts the
+    // canvas to a display's color profile, so there alpha covers c.
+    //
+    // The canvas shows a few frames longer than the video frame it was made
+    // for, so what it does to a different one has to stay invisible: m is at
+    // most 8, 3% of the brightness. Darkening near black would take more, and
+    // so would brightening near white without u_add, so the change is shifted
+    // by half a code value there, up in the shadows and down in the
+    // highlights, away from the side that can't be reached. Pure black and
+    // white stay as they are.
+    const FS_FASTEST = YCC + FAST + `
+uniform sampler2D u_block; // the frame, filtered so the middle of a block is its average
+uniform vec2 u_size;
+uniform bool u_dither, u_add;
 uniform float u_split;
 void main() {
-    vec2 p = vec2(floor(gl_FragCoord.x), u_texSize.y - 1.0 - floor(gl_FragCoord.y));
-    vec3 rgb = TEX(u_src, (p + 0.5) / u_texSize).rgb;
-    if (p.x >= u_split * u_texSize.x) {
-        rgb += (TEX(u_delta, (p + 0.5) / (2.0 * u_csize)).rgb - 128.0 / 255.0) / u_deltaScale;
+    vec2 p = vec2(floor(gl_FragCoord.x), u_size.y - 1.0 - floor(gl_FragCoord.y));
+    vec4 o = vec4(0.0);
+    if (p.x >= u_split * u_size.x) {
+        vec2 pos = (p + 0.5) / u_size;
+        vec3 rgb = TEX(u_block, pos).rgb;
+        vec3 orig = rgb2ycc(rgb);
+        vec3 res = fastDeband(p, pos, orig);
         if (u_grain > 0.0)
-            rgb += dycc2rgb(fastGrain(p, rgb2ycc(rgb)));
+            res += fastGrain(p, res);
+        vec3 code = rgb * 255.0;
+        vec3 D = dycc2rgb(res - orig) * 255.0;
+        if (u_dither) {
+            // The pattern moves with each frame: these are blocks, not pixels
+            vec2 q = gl_FragCoord.xy + 5.588238 * mod(u_frame, 64.0);
+            D += min(code, 0.5) * clamp(2.0 - code / 24.0, 0.0, 1.0)
+               + fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
+            if (!u_add)
+                D -= min(255.0 - code, 0.5) * clamp(2.0 - (255.0 - code) / 24.0, 0.0, 1.0);
+        } else {
+            D += 0.5;
+        }
+        D = floor(D);
+        vec3 need = max(-D - 0.48, 0.0) / max(rgb, 0.002);
+        if (!u_add)
+            need = max(need, max(D, 0.0) / max(1.0 - rgb, 0.002));
+        float m = min(ceil(max(need.r, max(need.g, need.b))), 8.0);
+        o = vec4(clamp(D + floor(m * rgb + 0.5), 0.0, u_add ? 255.0 : m), m) / 255.0;
     }
-    FRAG = finish(rgb);
+    FRAG = o;
 }`;
 
     // ------------------------------------------------------------------
@@ -859,8 +880,7 @@ vec2 upscaleChroma(vec2 p, vec2 uv, float y) { return cfl(p, y); }`;
         legacyFinalCfl: fsFinal(DEBAND_LEGACY, 'deband(p).x', UPSCALE_CFL),
         legacyFinalCflLite: fsFinal(DEBAND_LEGACY, 'deband(p).x', UPSCALE_CFL_LITE),
         fast: FS_FAST,
-        fastestDelta: FS_FASTEST_DELTA,
-        fastestFinal: FS_FASTEST_FINAL,
+        fastest: FS_FASTEST,
     };
     // Final pass program suffix per chroma upscaling
     const FINAL_CHROMA = { browser: '', cfl: 'Cfl', 'cfl-lite': 'CflLite' };
@@ -883,7 +903,7 @@ vec2 upscaleChroma(vec2 p, vec2 uv, float y) { return cfl(p, y); }`;
     const WGSL_PARAMS = [
         ['k', 2], ['srcSize', 2], ['texSize', 2], ['size', 2], ['csize', 2], ['neutral', 2],
         ['frame', 1], ['iter', 1, 'i32'], ['radius', 1], ['threshold', 1], ['grain', 1],
-        ['random', 1], ['range', 1], ['gain', 1], ['split', 1], ['deltaScale', 1],
+        ['random', 1], ['range', 1], ['gain', 1], ['split', 1],
         ['snap', 1, 'u32'], ['luma', 1, 'u32'], ['dither', 1, 'u32'],
     ];
     // Rounded up to the struct's alignment, that of a vec2
@@ -1155,30 +1175,6 @@ fn fastGrain(p: vec2f, res: vec3f) -> vec3f {
     return finish(fc.xy, rgb);
 }`;
 
-    // As FS_FASTEST_DELTA and FS_FASTEST_FINAL; one bilinear fetch takes the
-    // block's average
-    const WGSL_FASTEST_DELTA = WGSL_FAST_COMMON + `
-@fragment fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
-    let q = floor(fc.xy);
-    let pos = (2.0 * q + 1.0) / P.texSize;
-    let orig = rgb2ycc(srcLinear(pos));
-    return vec4f(dycc2rgb(fastDeband(q, pos, orig) - orig) * P.deltaScale + 128.0 / 255.0, 1.0);
-}`;
-    const WGSL_FASTEST_FINAL = WGSL_FAST_COMMON + `
-@group(0) @binding(4) var u_delta: texture_2d<f32>;
-@fragment fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
-    let p = floor(fc.xy);
-    var rgb = srcPixel((p + 0.5) / P.texSize);
-    if (p.x >= P.split * P.texSize.x) {
-        let delta = textureSampleLevel(u_delta, s_lin, (p + 0.5) / (2.0 * P.csize), 0.0).rgb;
-        rgb += (delta - 128.0 / 255.0) / P.deltaScale;
-        if (P.grain > 0.0) {
-            rgb += dycc2rgb(fastGrain(p, rgb2ycc(rgb)));
-        }
-    }
-    return finish(fc.xy, rgb);
-}`;
-
     // CFL ported to WGSL (same notice), the lite variant if lite
     const wgslCfl = (lite) => `
 const CFL_LITE = ${lite};
@@ -1335,22 +1331,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         legacyFinalCfl: wgslFinal(WGSL_DEBAND_LEGACY, WGSL_UPSCALE_CFL),
         legacyFinalCflLite: wgslFinal(WGSL_DEBAND_LEGACY, WGSL_UPSCALE_CFL_LITE),
         fast: WGSL_FAST,
-        fastestDelta: WGSL_FASTEST_DELTA,
-        fastestFinal: WGSL_FASTEST_FINAL,
     };
-
-    // Fastest stores the change its half resolution pass makes in an 8-bit
-    // texture, as change * scale + 128/255. Iteration i changes each YCbCr
-    // component by at most threshold / i, which changes RGB by at most 3.3
-    // times as much (blue, through Cb), so the scale fits that into the 127
-    // levels either side. Defaults leave steps of 1/50 of a code value, and
-    // no change is stored exactly.
-    function fastestDeltaScale(s) {
-        let bound = 0;
-        for (let i = 1; i <= s.iterations; i++)
-            bound += s.threshold / 16.384 / 1000 / i;
-        return (127 / 255) / Math.max(3.3 * bound, 1e-4);
-    }
 
     // ------------------------------------------------------------------
     // WebGL renderer
@@ -1364,19 +1345,22 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.w = 0;
             this.h = 0;
             this.fast = false;
-            this.fastest = false;
             this.chroma = 'browser';
             this.textures = [];
             this.fbos = [];
             this.init(backend);
         }
 
-        init(backend) {
-            const attrs = {
+        get attributes() {
+            return {
                 alpha: false, antialias: false, depth: false, stencil: false,
                 premultipliedAlpha: false, preserveDrawingBuffer: false,
                 powerPreference: 'high-performance',
             };
+        }
+
+        init(backend) {
+            const attrs = this.attributes;
             let gl = backend !== 'webgl1' ? this.canvas.getContext('webgl2', attrs) : null;
             const webgl2 = !!gl;
             if (!gl && backend !== 'webgl2')
@@ -1442,7 +1426,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
         get description() {
             return `${this.api}, ` +
-                   `${this.fastest ? 'half resolution pass' : this.fast ? 'single pass' : (this.packed ? 'packed 16-bit' : 'float') + ' planes'}, ` +
+                   `${this.fast ? 'single pass' : (this.packed ? 'packed 16-bit' : 'float') + ' planes'}, ` +
                    'RGBA8 upload' + CHROMA_DESCRIPTION[this.chroma];
         }
 
@@ -1505,11 +1489,10 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             return tex;
         }
 
-        // floatFormat is a WebGL2 sized format, half float RGBA on WebGL1; a
-        // null one makes an RGBA8 target
+        // floatFormat is a WebGL2 sized format, half float RGBA on WebGL1
         target(w, h, floatFormat) {
             const gl = this.gl;
-            const byte = this.packed || !floatFormat;
+            const byte = this.packed;
             const tex = this.texture();
             if (this.webgl2)
                 gl.texStorage2D(gl.TEXTURE_2D, 1, byte ? gl.RGBA8 : floatFormat, w, h);
@@ -1526,18 +1509,17 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
         resize(w, h, s) {
             const gl = this.gl;
-            const fastest = s.algo === 'fastest';
-            const fast = s.algo === 'fast' || fastest;
+            const fast = s.algo === 'fast';
             // Snapped luma is exactly on the 8-bit grid, so an 8-bit plane
             // holds it losslessly with half the memory traffic. Not for the
             // legacy shader: it filters luma bilinearly, and 8-bit textures
             // aren't guaranteed to filter with more than 8 bits of precision.
-            // The Fast modes have no planes.
+            // Fast has no planes.
             const yFormat = fast ? null : s.snap && s.algo !== 'gpu' ? gl.R8 : gl.R16F;
-            // CfL works on the planes, which the Fast modes don't make
+            // CfL works on the planes, which Fast doesn't make
             const chroma = !fast && (s.chroma === 'cfl' || s.chroma === 'cfl-lite') ? s.chroma : 'browser';
             if (w === this.w && h === this.h && yFormat === this.yFormat &&
-                chroma === this.chroma && fastest === this.fastest)
+                chroma === this.chroma)
                 return;
             for (const t of this.textures) gl.deleteTexture(t);
             for (const f of this.fbos) gl.deleteFramebuffer(f);
@@ -1557,9 +1539,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 this.yLow = this.target(cw, ch, gl.R16F);
             if (chroma === 'cfl')
                 this.cPred = this.target(w, h, gl.RG16F);
-            // Fastest's change at half resolution
-            if (fastest)
-                this.fastDelta = this.target(cw, ch, null);
 
             this.canvas.width = w;
             this.canvas.height = h;
@@ -1567,7 +1546,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.h = h;
             this.yFormat = yFormat;
             this.fast = fast;
-            this.fastest = fastest;
             this.chroma = chroma;
             this.checkUpload = true;
         }
@@ -1606,10 +1584,9 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             gl.drawArrays(gl.TRIANGLES, 0, 3);
         }
 
-        // k is the Kr and Kb of the matrix the browser made RGB with
-        render(video, s, k) {
+        // Uploads the frame and binds the triangle
+        begin(video) {
             const gl = this.gl;
-            this.resize(video.videoWidth, video.videoHeight, s);
             this.upload(video);
             if (this.checkUpload) {
                 this.checkUpload = false;
@@ -1617,10 +1594,43 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 if (err !== gl.NO_ERROR)
                     throw new Error('Video upload failed (GL error ' + err + ')');
             }
-
             gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
             gl.enableVertexAttribArray(0);
             gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        }
+
+        // While on, counts the frames drawn (timed) and those drawn while the
+        // GPU was still busy with the one before (late). WebGL1 can't tell.
+        set timing(on) {
+            this.timed = this.late = 0;
+            this.fencing = on && this.webgl2;
+            if (!on && this.fence) {
+                this.gl.deleteSync(this.fence);
+                this.fence = null;
+            }
+        }
+        timeFrame() {
+            const gl = this.gl;
+            if (this.fence) {
+                this.timed++;
+                if (gl.getSyncParameter(this.fence, gl.SYNC_STATUS) !== gl.SIGNALED)
+                    this.late++;
+                gl.deleteSync(this.fence);
+            }
+            this.fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
+
+        // k is the Kr and Kb of the matrix the browser made RGB with
+        render(video, s, k) {
+            this.renderFrame(video, s, k);
+            if (this.fencing)
+                this.timeFrame();
+        }
+
+        renderFrame(video, s, k) {
+            const gl = this.gl;
+            this.resize(video.videoWidth, video.videoHeight, s);
+            this.begin(video);
 
             // Hardware filtering only works on unpacked float planes
             const linear = !this.packed;
@@ -1661,23 +1671,10 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             };
 
             if (this.fast) {
-                const setFast = (loc) => {
+                this.pass(this.prog('fast'), null, [['u_src', this.src, false]], (loc) => {
                     setDeband(loc, this, 0); // the frame is the plane; neutral is set in the shader
                     setOutput(loc);
-                    if (this.fastest) {
-                        gl.uniform1f(loc.u_deltaScale, fastestDeltaScale(s));
-                        gl.uniform2f(loc.u_csize, this.fastDelta.w, this.fastDelta.h);
-                    }
-                };
-                if (this.fastest) {
-                    this.pass(this.prog('fastestDelta'), this.fastDelta, [['u_src', this.src, false]], setFast);
-                    this.pass(this.prog('fastestFinal'), null, [
-                        ['u_src', this.src, false],
-                        ['u_delta', this.fastDelta.tex, true],
-                    ], setFast);
-                } else {
-                    this.pass(this.prog('fast'), null, [['u_src', this.src, false]], setFast);
-                }
+                });
                 return;
             }
 
@@ -1732,6 +1729,91 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         }
     }
 
+    // Fastest works on blocks of the frame, as many as fit in this many pixels
+    // (960x540 for 16:9), or on every pixel of smaller videos. Its cost
+    // depends little on the video's resolution then.
+    const OVERLAY_PIXELS = 960 * 540;
+    // and updates on the first video frame after this many ms: 15 times a
+    // second at 60 and 30 fps, 12 at 24 fps. Showing a new canvas costs the
+    // browser more GPU time than all that is drawn into it, and banding moves
+    // slowly.
+    const OVERLAY_INTERVAL = 55;
+
+    // The Fastest mode's renderer (see FS_FASTEST): one small pass into a
+    // transparent canvas over the video. Always WebGL: WebGPU took more GPU
+    // time for the same.
+    class OverlayDebander extends WebGLDebander {
+        constructor(canvas, backend) {
+            super(canvas, backend === 'webgpu' ? 'auto' : backend);
+            const gl = this.gl;
+            this.overlay = true;
+            this.src = this.texture();
+            // The block's average is one bilinear fetch, while the scattered
+            // ones stay nearest, which touch fewer cache lines. WebGL1 has one
+            // filter per texture; there a pixel stands in for its block.
+            if (this.webgl2) {
+                this.blockSampler = gl.createSampler();
+                gl.samplerParameteri(this.blockSampler, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+                gl.samplerParameteri(this.blockSampler, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+                gl.samplerParameteri(this.blockSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.samplerParameteri(this.blockSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.bindSampler(1, this.blockSampler);
+            }
+            // Whole blocks, or the dithering would blur into partial changes
+            canvas.style.imageRendering = 'pixelated';
+        }
+
+        // The browser's own GPU, which has the video: another one would need
+        // every frame copied over
+        get attributes() {
+            return {
+                alpha: true, antialias: false, depth: false, stencil: false,
+                premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'default',
+            };
+        }
+
+        get description() {
+            return `${this.api}, ${this.canvas.width}\u00d7${this.canvas.height} overlay on the browser's own video`;
+        }
+
+        renderFrame(video, s, k) {
+            const gl = this.gl;
+            const w = video.videoWidth, h = video.videoHeight;
+            if (w !== this.w || h !== this.h) {
+                const scale = Math.min(1, Math.sqrt(OVERLAY_PIXELS / (w * h)));
+                this.canvas.width = Math.max(1, Math.round(w * scale));
+                this.canvas.height = Math.max(1, Math.round(h * scale));
+                this.w = w;
+                this.h = h;
+                this.checkUpload = true;
+            }
+            gl.activeTexture(gl.TEXTURE0);
+            this.begin(video);
+            this.frame = (this.frame + 1) % 16777216;
+            const cw = this.canvas.width, ch = this.canvas.height;
+            const { prog, loc } = this.prog('fastest');
+            gl.useProgram(prog);
+            gl.viewport(0, 0, cw, ch);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, this.src);
+            gl.uniform1i(loc.u_src, 0);
+            gl.uniform1i(loc.u_block, 1);
+            gl.uniform2f(loc.u_k, k[0], k[1]);
+            gl.uniform2f(loc.u_texSize, w, h);
+            gl.uniform2f(loc.u_size, cw, ch);
+            // Mapped as in WebGLDebander.renderFrame()
+            gl.uniform1f(loc.u_frame, this.frame);
+            gl.uniform1i(loc.u_iter, s.iterations);
+            gl.uniform1f(loc.u_radius, s.range);
+            gl.uniform1f(loc.u_threshold, s.threshold / 16.384 / 1000);
+            gl.uniform1f(loc.u_grain, s.grain / 8.192 / 1000);
+            gl.uniform1i(loc.u_dither, s.dither ? 1 : 0);
+            gl.uniform1i(loc.u_add, /Firefox\//.test(navigator.userAgent) ? 1 : 0);
+            gl.uniform1f(loc.u_split, s.split ? 0.5 : -1.0);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+    }
+
     // ------------------------------------------------------------------
     // WebGPU renderer: the WebGL renderer's passes in WGSL, recorded into one
     // command buffer per frame
@@ -1756,8 +1838,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.w = 0;
             this.h = 0;
             this.copyFormat = null;
+            this.pending = 0; // frames the GPU hasn't finished, while timing
             this.fast = false;
-            this.fastest = false;
             this.chroma = 'browser';
             this.textures = [];
             this.pipelines = {};
@@ -1787,7 +1869,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         }
 
         get description() {
-            return `WebGPU, ${this.fastest ? 'half resolution pass' : this.fast ? 'single pass' : 'float planes'}, ` +
+            return `WebGPU, ${this.fast ? 'single pass' : 'float planes'}, ` +
                    (this.external ? 'imported video' : 'RGBA8 copy') +
                    CHROMA_DESCRIPTION[this.chroma];
         }
@@ -1839,14 +1921,13 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
         // Formats as in WebGLDebander.resize()
         resize(w, h, s) {
-            const fastest = s.algo === 'fastest';
-            const fast = s.algo === 'fast' || fastest;
+            const fast = s.algo === 'fast';
             // An imported frame needs no texture to copy it into
             const copyFormat = this.external ? null : 'rgba8unorm';
             const yFormat = fast ? null : s.snap && s.algo !== 'gpu' ? 'r8unorm' : 'r16float';
             const chroma = !fast && (s.chroma === 'cfl' || s.chroma === 'cfl-lite') ? s.chroma : 'browser';
             if (w === this.w && h === this.h && copyFormat === this.copyFormat && yFormat === this.yFormat &&
-                chroma === this.chroma && fastest === this.fastest)
+                chroma === this.chroma)
                 return;
             for (const t of this.textures)
                 t.destroy();
@@ -1863,8 +1944,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 this.yLow = this.texture(cw, ch, 'r16float');
             if (chroma === 'cfl')
                 this.cPred = this.texture(w, h, 'rg16float');
-            if (fastest)
-                this.fastDelta = this.texture(cw, ch, 'rgba8unorm');
 
             this.canvas.width = w;
             this.canvas.height = h;
@@ -1873,7 +1952,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.copyFormat = copyFormat;
             this.yFormat = yFormat;
             this.fast = fast;
-            this.fastest = fastest;
             this.chroma = chroma;
         }
 
@@ -1943,19 +2021,14 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 rp.draw(3);
                 rp.end();
             };
-            // Deband params for a plane, mapped as in WebGLDebander.render()
+            // Deband params for a plane, mapped as in WebGLDebander.renderFrame()
             const deband = (plane, neutral) => Object.assign({ texSize: [plane.w, plane.h], iter: s.iterations }, legacy
                 ? { random, range: s.range, threshold: s.threshold, gain: s.grain / 8192.0 }
                 : { frame: this.frame, radius: s.range, threshold: s.threshold / 16.384 / 1000,
                     grain: s.grain / 8.192 / 1000, neutral: [neutral, neutral] });
             const output = { k, dither: s.dither ? 1 : 0, split: s.split ? 0.5 : -1.0 };
 
-            if (this.fastest) {
-                const params = Object.assign(deband(this, 0), output,
-                                             { csize: [this.fastDelta.w, this.fastDelta.h], deltaScale: fastestDeltaScale(s) });
-                pass('fastestDelta', this.fastDelta, {}, params);
-                pass('fastestFinal', null, { u_delta: this.fastDelta.view }, params);
-            } else if (this.fast) {
+            if (this.fast) {
                 pass('fast', null, {}, Object.assign(deband(this, 0), output));
             } else {
                 const srcParams = { k, srcSize: [this.w, this.h] };
@@ -1981,7 +2054,23 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                                    { size: [this.w, this.h], csize: [this.cDelta.w, this.cDelta.h] }));
             }
             device.queue.writeBuffer(this.params, 0, this.paramData.buffer, 0, PARAMS_STRIDE * slots);
-            device.queue.submit([encoder.finish()]);
+            if (this.fencing) {
+                this.timed++;
+                if (this.pending)
+                    this.late++;
+                this.pending++;
+                const done = () => { this.pending--; };
+                device.queue.submit([encoder.finish()]);
+                device.queue.onSubmittedWorkDone().then(done, done);
+            } else {
+                device.queue.submit([encoder.finish()]);
+            }
+        }
+
+        // As WebGLDebander's
+        set timing(on) {
+            this.timed = this.late = 0;
+            this.fencing = on;
         }
     }
 
@@ -2000,6 +2089,10 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // Video frame callbacks are available and watched for throttling
     let watchFrames = false;
     let lastPresented = -1;
+    // The canvas is Fastest's overlay, on which less is drawn, less often,
+    // and the timer until its next update
+    let overlay = false;
+    let overlayTimer = null;
 
     // Fingerprinting protection (Tor/Mullvad Browser) rounds timers to whole
     // 60 Hz frames (16.7 ms) and throttles video frame callbacks with them;
@@ -2117,6 +2210,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     function attach(v) {
         detach();
         video = v;
+        overlay = settings.algo === 'fastest';
         const c = canvas = document.createElement('canvas');
         canvas.className = 'yt-deband-canvas';
         Object.assign(canvas.style, {
@@ -2159,7 +2253,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         inView.observe(v);
         onScreen = true;
         boxObservers = [resize, style, inView];
-        watchFrames = !!v.requestVideoFrameCallback && !coarseTimers;
+        // Throttled callbacks still come as often as the overlay updates
+        watchFrames = !!v.requestVideoFrameCallback && (overlay || !coarseTimers);
         perDisplayFrame = !watchFrames;
         resetFrameWatch();
         createDebander();
@@ -2175,7 +2270,9 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             video.cancelVideoFrameCallback(frameCallbackId);
         if (rafId !== null)
             cancelAnimationFrame(rafId);
-        frameCallbackId = rafId = null;
+        clearTimeout(overlayTimer);
+        frameCallbackId = rafId = overlayTimer = null;
+        load.reset();
         for (const o of boxObservers)
             o.disconnect();
         boxObservers = [];
@@ -2196,10 +2293,15 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // video for a frame now and then, which it never did on WebGL2, and with
     // upload() as it is WebGPU measured heavier. So it is only used when picked.
     async function makeDebander(c, backend) {
-        return backend === 'webgpu' ? WebGPUDebander.create(c) : new WebGLDebander(c, backend);
+        return overlay ? new OverlayDebander(c, backend)
+            : backend === 'webgpu' ? WebGPUDebander.create(c) : new WebGLDebander(c, backend);
     }
 
+    // Only while debanding is on: a renderer takes GPU memory, and on laptops
+    // with two GPUs may keep the faster one awake
     function createDebander() {
+        if (!settings.enabled)
+            return;
         const token = creating = {};
         makeDebander(canvas, settings.backend).then((d) => {
             if (creating !== token) {
@@ -2222,6 +2324,22 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             setStatus('Error: ' + e.message);
             console.error('[yt-deband]', e);
         });
+    }
+
+    // Turning debanding off lets go of the renderer, but only after a while,
+    // so switching it on and off to compare stays instant. Turning it on
+    // also tries again after an error.
+    let releaseTimer = null;
+    function enabledChanged() {
+        clearTimeout(releaseTimer);
+        if (!settings.enabled) {
+            releaseTimer = setTimeout(() => {
+                if (video && debander)
+                    attach(video);
+            }, 30000);
+        } else if (video && !debander && !creating) {
+            attach(video);
+        }
     }
 
     // A lost device (driver reset, GPU process crash) is set up again on a new
@@ -2268,15 +2386,18 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     function schedule() {
         if (!video || !settings.enabled)
             return;
-        if (watchFrames && frameCallbackId === null)
+        if (watchFrames && frameCallbackId === null && overlayTimer === null)
             frameCallbackId = video.requestVideoFrameCallback(onVideoFrame);
         if (perDisplayFrame && rafId === null) {
-            let lastTime = -1;
-            const tick = () => {
+            let lastTime = -1, lastDraw = -1e9;
+            const tick = (now) => {
                 rafId = null;
                 if (!settings.enabled)
                     return;
                 rafId = requestAnimationFrame(tick);
+                if (overlay && now - lastDraw < OVERLAY_INTERVAL)
+                    return;
+                lastDraw = now;
                 if (video && (!video.paused || video.currentTime !== lastTime)) {
                     lastTime = video.currentTime;
                     draw();
@@ -2290,6 +2411,16 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         frameCallbackId = null;
         if (!settings.enabled)
             return resetFrameWatch();
+        // Asking for the next callback only when an update is due also spares
+        // the page a rendering update for every frame in between
+        if (overlay) {
+            draw();
+            overlayTimer = setTimeout(() => {
+                overlayTimer = null;
+                schedule();
+            }, OVERLAY_INTERVAL);
+            return;
+        }
         if (lastPresented >= 0) {
             frameWindow.callbacks++;
             if (meta.presentedFrames - lastPresented > 1)
@@ -2473,7 +2604,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             const t1 = performance.now();
             stats.count++;
             stats.cpu += t1 - t0;
-            const working = `Debanding ${debander.w}×${debander.h}`;
+            const working = `Debanding ${debander.w}\u00d7${debander.h}`;
             if (video.paused) {
                 setStatus(`${working} on ${debander.api}, paused`, debander.description);
                 stats.count = stats.cpu = 0;
@@ -2482,8 +2613,11 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 const rate = stats.count * 1000 / (t1 - stats.since);
                 // After a pause or a switch the rate isn't known for a second
                 const known = t1 - stats.since >= 1000 && t1 - stats.since < 2000;
-                setStatus(`${working}${known ? ` at ${rate.toFixed(0)} fps` : ''} on ${debander.api}`,
-                          `${debander.description}, drawn per ${perDisplayFrame ? 'display' : 'video'} frame, ` +
+                if (!overlay)
+                    load.check(known ? rate : 0, t1);
+                setStatus(`${working}${known && !overlay ? ` at ${rate.toFixed(0)} fps` : ''} on ${debander.api}`,
+                          `${debander.description}, ${overlay ? (known ? `updated ${rate.toFixed(0)} times a second` : 'updated')
+                              : `drawn per ${perDisplayFrame ? 'display' : 'video'} frame`}, ` +
                           `${(stats.cpu / stats.count).toFixed(2)} ms of CPU time each`);
                 stats.count = 0;
                 stats.cpu = 0;
@@ -2500,6 +2634,89 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             debander = null;
         }
     }
+
+    // Notices when debanding can't keep up with the video, and offers the next
+    // lighter mode: fewer frames drawn than the video has, for 5 seconds in a
+    // row, while the GPU is mostly late with them. The second part tells it
+    // from a page that is busy loading, or a display or browser (saving
+    // power) that shows fewer frames than the video has. Fastest isn't
+    // watched, as the video doesn't wait for it.
+    const load = {
+        behind: null, // { drawn, fps } while it doesn't keep up
+        streak: 0,
+        frames: -1, // the video's frame count at the last check, and when
+        at: 0,
+        offered: new Set(), // modes it was offered in, on this page
+
+        reset() {
+            this.streak = 0;
+            this.frames = -1;
+            if (this.behind) {
+                this.behind = null;
+                refreshPanel();
+            }
+        },
+
+        // rate: the frames drawn a second since the last check, or 0 if not
+        // known
+        check(rate, now) {
+            const frames = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality().totalVideoFrames : 0;
+            const fps = this.frames < 0 ? 0 : (frames - this.frames) * 1000 / (now - this.at);
+            this.frames = frames;
+            this.at = now;
+            // Sped up, a video has more frames than a display may show
+            if (!rate || fps < 10 || video.playbackRate > 1 || document.hidden)
+                return;
+            const slow = rate < 0.85 * fps;
+            // Timing starts with the first slow second and says nothing about it
+            const late = !debander.fencing || (debander.timed > 0 && debander.late >= debander.timed / 2);
+            if (slow || debander.fencing)
+                debander.timing = slow;
+            const was = this.streak;
+            this.streak = slow && late ? Math.min(was + 1, 5) : Math.max(was - 1, 0);
+            if (this.streak === 5) {
+                this.behind = { drawn: Math.round(rate), fps: Math.round(fps) };
+                refreshPanel();
+                this.offer();
+            } else if (!this.streak && this.behind) {
+                this.behind = null;
+                refreshPanel();
+            }
+        },
+
+        get lighter() {
+            return settings.algo === 'fast' ? ['fastest', 'Fastest'] : ['fast', 'Fast'];
+        },
+
+        // Once per mode, and not again after Not now
+        offer() {
+            const mode = settings.algo;
+            if (this.offered.has(mode) || settings.hintsOff.split(' ').includes(mode) ||
+                (panel && panel.root.style.display !== 'none'))
+                return;
+            this.offered.add(mode);
+            const [algo, name] = this.lighter;
+            const { drawn, fps } = this.behind;
+            const n = addMessage(`Debanding can't keep up: ${drawn} of ${fps} frames a second. ${name} mode is lighter.`, 20000, {
+                bottom: '80px', left: '24px', maxWidth: '360px', background: 'rgba(28, 28, 28, 0.95)', pointerEvents: 'auto',
+            });
+            const button = (text, primary, onclick) => el('button', {
+                type: 'button', textContent: text,
+                style: {
+                    font: 'inherit', fontWeight: '500', cursor: 'pointer', border: '0', borderRadius: '14px', padding: '5px 12px',
+                    color: primary ? '#0f0f0f' : '#fff', background: primary ? '#fff' : 'rgba(255, 255, 255, 0.15)',
+                },
+                onclick: (e) => {
+                    e.stopPropagation();
+                    n.remove();
+                    onclick();
+                },
+            });
+            n.append(el('div', { style: { display: 'flex', gap: '8px', marginTop: '8px' } },
+                button(`Switch to ${name}`, true, () => applySetting('algo', algo)),
+                button('Not now', false, () => applySetting('hintsOff', `${settings.hintsOff} ${mode}`.trim()))));
+        },
+    };
 
     // "DB" button in the player's control bar that opens the settings panel
     function ensurePlayerButton() {
@@ -3089,7 +3306,9 @@ void main() {
     // theater mode would make a canvas of 8 MP and more. Past this many
     // pixels it renders at a lower resolution and the browser scales it up;
     // the content is so smooth that this loses next to nothing.
+    // Fastest has it render far fewer, and update its crossfade less often.
     const AMBIENT_MAX_PIXELS = 4e6;
+    const AMBIENT_FASTEST_PIXELS = 4e5;
 
     const AMBIENT_CONTEXT = {
         alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
@@ -3150,6 +3369,7 @@ void main() {
 
             inner.after(this.canvas);
             this.raf = null;
+            this.timer = null;
             this.placed = false;
             // YouTube sets the pair's size and scale in its inline style;
             // resizing the page or the player resizes it
@@ -3196,7 +3416,8 @@ void main() {
             const origin = c.getBoundingClientRect();
             const dpr = devicePixels || window.devicePixelRatio || 1;
             const [l, t, r, b] = [rect.left, rect.top, rect.right, rect.bottom].map((v) => Math.round(v * dpr) / dpr);
-            const scale = Math.min(1, Math.sqrt(AMBIENT_MAX_PIXELS / ((r - l) * (b - t) * dpr * dpr)));
+            const most = settings.algo === 'fastest' ? AMBIENT_FASTEST_PIXELS : AMBIENT_MAX_PIXELS;
+            const scale = Math.min(1, Math.sqrt(most / ((r - l) * (b - t) * dpr * dpr)));
             Object.assign(c.style, {
                 left: l - origin.left + 'px', top: t - origin.top + 'px',
                 width: r - l + 'px', height: b - t + 'px',
@@ -3227,8 +3448,15 @@ void main() {
             const opBack = opFront < 1 ? opacity(this.back) : 0;
             // Follow the crossfade to its end, drawing only when it moves (it
             // may go in steps, and displays may refresh far faster)
-            if (this.front.getAnimations().length)
-                this.request(false);
+            if (this.front.getAnimations().length) {
+                if (settings.algo !== 'fastest')
+                    this.request(false);
+                else if (this.timer === null)
+                    this.timer = setTimeout(() => {
+                        this.timer = null;
+                        this.request(false);
+                    }, OVERLAY_INTERVAL);
+            }
             const same = !this.changed && opFront === this.opFront && opBack === this.opBack;
             this.changed = false;
             this.opFront = opFront;
@@ -3261,6 +3489,7 @@ void main() {
                 return;
             if (this.raf !== null)
                 cancelAnimationFrame(this.raf);
+            clearTimeout(this.timer);
             for (const o of this.observers)
                 o.disconnect();
             this.show(false);
@@ -3318,8 +3547,10 @@ void main() {
         for (const inner of document.querySelectorAll('[data-yt-deband-ambient]'))
             ambientDrawn(inner);
         for (const view of ambientViews.values()) {
-            if (view)
+            if (view) {
+                view.placed = false; // Fastest renders it smaller
                 view.request();
+            }
         }
     }
 
@@ -3370,12 +3601,17 @@ void main() {
     // says whether one was. The codec and quality of the video playing only
     // follow a change made here.
     function settingsChanged(changed) {
-        if (changed('enabled') || changed('ambient'))
+        if (changed('enabled') || changed('ambient') || changed('algo'))
             refreshAmbient();
-        // A canvas keeps its first context type, so a backend switch needs a
-        // new one. Picking a renderer again also retries one that failed.
-        if (changed('backend') && video)
+        // A canvas keeps its first context, so another backend, or going to or
+        // from Fastest's transparent one, needs a new one. Picking a renderer
+        // again also retries one that failed.
+        if (video && (changed('backend') || overlay !== (settings.algo === 'fastest')))
             attach(video);
+        else if (changed('algo'))
+            load.reset();
+        if (changed('enabled'))
+            enabledChanged();
         refreshPanel();
         schedule();
         requestRender();
@@ -3600,6 +3836,21 @@ void main() {
         return { changes, found, profiles: presets, more, notes: [...notes] };
     }
 
+    // The settings as mpv.conf lines, which readMpvOptions() reads back: the
+    // ones in effect, then the user's presets as profiles
+    function mpvConfig() {
+        const values = (p) => PRESET_KEYS.map((k) => `deband-${k}=${p[k]}`);
+        // Starting with [default], they aren't taken as part of a profile
+        // when pasted after one
+        const lines = ['# From YouTube Deband', '[default]', 'deband=yes', ...values(settings),
+                       `vo=${settings.algo === 'gpu' ? 'gpu' : 'gpu-next'}`];
+        if (settings.chroma !== 'browser' && !settings.algo.startsWith('fast'))
+            lines.push(`glsl-shaders-append=~~/CfL_Prediction${settings.chroma === 'cfl-lite' ? '_Lite' : ''}.glsl`);
+        for (const p of customPresets)
+            lines.push('', `[${p.name.replace(/[[\]]/g, '')}]`, ...values(p));
+        return lines.join('\n') + '\n';
+    }
+
     // The panel lives in a shadow root, so YouTube's styles don't reach it and
     // these don't leak out. YouTube sets no style-src, so a <style> is allowed.
     const PANEL_CSS = `
@@ -3795,7 +4046,7 @@ a:hover { text-decoration: underline; }
         const line = (title, desc, control, fullOnly) => el('label', { className: fullOnly ? 'line full-only' : 'line' },
             el('span', { className: 'text' },
                 el('span', { textContent: title }),
-                ...(fullOnly ? [el('span', { className: 'only', textContent: ' · Not used by Fast and Fastest' })] : []),
+                ...(fullOnly ? [el('span', { className: 'only', textContent: ' \u00b7 Not used by Fast and Fastest' })] : []),
                 el('span', { className: 'desc', textContent: desc })),
             control);
 
@@ -3841,11 +4092,22 @@ a:hover { text-decoration: underline; }
             advice.replaceChildren(...notes.map(([, , text]) => el('div', { textContent: text })));
             advice.hidden = !notes.length;
         };
+        // That the mode picked can't keep up, with a lighter one to switch to
+        const behind = el('div', { className: 'advice' });
+        behind.refresh = () => {
+            behind.hidden = !load.behind;
+            if (load.behind) {
+                const [algo, name] = load.lighter;
+                behind.replaceChildren(
+                    el('div', { textContent: `Can't keep up with this video: ${load.behind.drawn} of ${load.behind.fps} frames a second are drawn.` }),
+                    el('div', { className: 'row', style: { marginTop: '6px' } }, button(`Switch to ${name}`, () => applySetting('algo', algo))));
+            }
+        };
         // Click, then press the combination; Escape cancels
         const hotkey = (key) => {
             const input = el('input', {
                 type: 'text', readOnly: true, className: 'key',
-                onfocus: (e) => { e.target.value = 'Press keys…'; },
+                onfocus: (e) => { e.target.value = 'Press keys\u2026'; },
                 onblur: () => refreshPanel(),
                 onkeydown: (e) => {
                     e.preventDefault();
@@ -3854,7 +4116,9 @@ a:hover { text-decoration: underline; }
                         e.target.blur();
                         return;
                     }
-                    const combo = comboFromEvent(e);
+                    // A letter of another script is kept as the Latin one,
+                    // which works in either layout
+                    const combo = comboFromEvent(e, (isLetter(e.key) && latinLetter(e)) || e.key);
                     if (!combo)
                         return;
                     e.target.blur();
@@ -4059,7 +4323,7 @@ a:hover { text-decoration: underline; }
                     const note = saved ? 'Already saved' : own ? 'Replaces your preset' : builtIn ? `${p.name} is a built-in preset` : '';
                     return el('label', { className: 'check' }, tick, el('span', { className: 'text' },
                         el('span', { textContent: name }),
-                        ...(note ? [el('span', { className: 'note', textContent: ' · ' + note })] : []),
+                        ...(note ? [el('span', { className: 'note', textContent: ' \u00b7 ' + note })] : []),
                         el('span', { className: 'desc', textContent: p.about })));
                 }));
                 more.hidden = !options.more;
@@ -4071,6 +4335,23 @@ a:hover { text-decoration: underline; }
                 result.hidden = !text.value.trim();
             };
             return root;
+        };
+        const copyMpvConfig = async () => {
+            const config = mpvConfig();
+            try {
+                await navigator.clipboard.writeText(config);
+            } catch (e) {
+                // Not allowed here (in an embed, say): copy a selection
+                const text = el('textarea', { value: config, style: { position: 'fixed', opacity: '0' } });
+                box.append(text);
+                text.select();
+                const copied = document.execCommand('copy');
+                text.remove();
+                if (!copied)
+                    return say('The browser didn\'t allow copying');
+            }
+            const n = customPresets.length;
+            say(`Copied mpv.conf lines${n ? `, with ${n === 1 ? 'your preset as a profile' : `your ${n} presets as profiles`}` : ''}`);
         };
         // A button per codec that switches this video to it, the one playing
         // highlighted, and the codec to prefer for every video
@@ -4103,7 +4384,7 @@ a:hover { text-decoration: underline; }
                     buttons[i].title = why || (info ? `Play this video in ${text}` : '');
                     buttons[i].setAttribute('aria-checked', !!info && info.family === c && !codecSwitching);
                 });
-                playing.textContent = codecSwitching ? `Switching to ${codecSwitching === 'auto' ? 'YouTube\'s pick' : name(codecSwitching)}…`
+                playing.textContent = codecSwitching ? `Switching to ${codecSwitching === 'auto' ? 'YouTube\'s pick' : name(codecSwitching)}\u2026`
                     : info && info.unreadable ? `Playing ${info.family === 'other' ? info.codec : name(info.family)}. ` +
                              'This video\'s formats can\'t be found in YouTube\'s player response, so its codec can\'t be switched. YouTube may have changed it.'
                     : info ? `Playing ${info.family === 'other' ? info.codec : name(info.family)}. ` +
@@ -4128,7 +4409,7 @@ a:hover { text-decoration: underline; }
                 about);
             root.refresh = (preferred) => {
                 select.value = preferred;
-                const size = video && video.videoHeight ? `Playing ${video.videoWidth}×${video.videoHeight}. ` : '';
+                const size = video && video.videoHeight ? `Playing ${video.videoWidth}\u00d7${video.videoHeight}. ` : '';
                 about.textContent = size + (preferred === 'auto' ? 'YouTube picks the quality, and changes it to suit the connection.'
                     : preferred === 'highest' ? 'The best each video comes in, held as if picked in YouTube\'s quality menu, so a slow connection buffers.'
                     : 'Held as if picked in YouTube\'s quality menu, so a slow connection buffers. Videos that don\'t reach it play in the best they have.');
@@ -4151,7 +4432,7 @@ a:hover { text-decoration: underline; }
                 ['gpu-next', 'gpu-next', 'mpv\'s default: vo=gpu-next debanding (libplacebo).'],
                 ['gpu', 'gpu', 'mpv\'s older vo=gpu debanding shader.'],
                 ['fast', 'Fast', 'For weak GPUs: gpu-next in a single pass, a fraction of the GPU work, nearly the same result.'],
-                ['fastest', 'Fastest', 'For integrated graphics: Fast worked out at half resolution, a quarter to a third of its debanding work. Leaves the finest streaks.'],
+                ['fastest', 'Fastest', 'For the weakest GPUs: the browser plays the video itself, and only a small overlay of changes is drawn over it. Coarser grain.'],
             ]),
             preset: presetPicker(),
             iterations: param('iterations', 'Iterations'),
@@ -4235,7 +4516,7 @@ a:hover { text-decoration: underline; }
 
         const pages = {
             deband: el('div', { role: 'tabpanel', 'aria-label': 'Deband' },
-                group('Mode', false, inputs.algo),
+                group('Mode', false, inputs.algo, behind),
                 group('Preset', false, inputs.preset),
                 group('Parameters', false,
                     inputs.iterations, inputs.threshold, inputs.range, inputs.grain, advice,
@@ -4259,10 +4540,12 @@ a:hover { text-decoration: underline; }
                     line('Open this panel', 'Shows and hides these settings', inputs.hotkeyPanel),
                     el('div', { className: 'desc', textContent: 'Click a shortcut, then press the new keys; Esc cancels.' })),
                 group('Import from mpv', false, inputs.mpv),
+                group(null, false,
+                    line('Copy for mpv', 'These settings as mpv.conf lines, your presets as profiles', button('Copy', copyMpvConfig))),
                 group(null, false, el('div', { className: 'row' }, reset)),
                 group('About', false,
                     el('div', { className: 'desc', style: { marginTop: '0' } },
-                        `YouTube Deband ${VERSION} · `,
+                        `YouTube Deband ${VERSION} \u00b7 `,
                         el('a', { href: 'https://github.com/Pagal3/youtube-deband', target: '_blank', rel: 'noopener', textContent: 'GitHub' })))),
         };
         const tabNames = [['deband', 'Deband'], ['picture', 'Picture'], ['advanced', 'Advanced']];
@@ -4337,7 +4620,7 @@ a:hover { text-decoration: underline; }
         });
         root.attachShadow({ mode: 'open' }).append(el('style', { textContent: PANEL_CSS }), box);
         document.body.append(root);
-        return { root, box, inputs, advice, showStatus };
+        return { root, box, inputs, advice, behind, showStatus };
     }
 
     function refreshPanel() {
@@ -4347,6 +4630,7 @@ a:hover { text-decoration: underline; }
         for (const [key, input] of Object.entries(panel.inputs))
             input.refresh(settings[key]);
         panel.advice.refresh();
+        panel.behind.refresh();
         panel.box.classList.toggle('fast', settings.algo === 'fast' || settings.algo === 'fastest');
         panel.showStatus();
     }
@@ -4450,7 +4734,7 @@ a:hover { text-decoration: underline; }
     // "Ctrl+Alt+d". Matching what was recorded keeps them working where e.key
     // is an AltGr character (Ctrl+Alt is AltGr on many Windows layouts) and
     // e.code is blanked (fingerprinting protection in Tor/Mullvad Browser).
-    function comboFromEvent(e) {
+    function comboFromEvent(e, key = e.key) {
         if (['Control', 'Alt', 'Shift', 'Meta', 'AltGraph', 'OS'].includes(e.key))
             return null;
         const parts = [];
@@ -4458,8 +4742,21 @@ a:hover { text-decoration: underline; }
         if (e.altKey) parts.push('Alt');
         if (e.shiftKey) parts.push('Shift');
         if (e.metaKey) parts.push('Meta');
-        parts.push(e.key.length === 1 ? e.key.toLowerCase() : e.key);
+        parts.push(key.length === 1 ? key.toLowerCase() : key);
         return parts.join('+');
+    }
+
+    const isLetter = (key) => /^\p{L}$/u.test(key);
+
+    // The Latin letter of the key pressed where the layout gives something
+    // else for it, or null: another script's letter (Cyrillic, Greek), or a
+    // symbol, as where Ctrl+Alt is AltGr and B gives "{". Such a symbol may be
+    // meant for the text field it is typed in.
+    function latinLetter(e) {
+        const code = /^Key([A-Z])$/.exec(e.code || '');
+        if (!code || /\p{Script=Latin}/u.test(e.key) && e.key !== 'Dead' || (!isLetter(e.key) && isEditable(e.target)))
+            return null;
+        return code[1].toLowerCase();
     }
 
     function isEditable(target) {
@@ -4475,13 +4772,16 @@ a:hover { text-decoration: underline; }
         const combo = comboFromEvent(e);
         if (!combo)
             return;
+        const letter = latinLetter(e);
+        const latin = letter && comboFromEvent(e, letter);
+        const pressed = (hotkey) => combo === hotkey || latin === hotkey;
         // A hotkey without Ctrl/Alt/Meta must not fire while typing
         if (!(e.ctrlKey || e.altKey || e.metaKey) && isEditable(e.target))
             return;
-        if (combo === settings.hotkeyToggle) {
+        if (pressed(settings.hotkeyToggle)) {
             applySetting('enabled', !settings.enabled);
             showToast(`Debanding ${settings.enabled ? 'on' : 'off'}`);
-        } else if (combo === settings.hotkeyPanel) {
+        } else if (pressed(settings.hotkeyPanel)) {
             togglePanel();
         } else {
             return;
