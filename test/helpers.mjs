@@ -24,7 +24,8 @@ const BROWSERS = [
 ];
 
 // SwiftShader renders on the CPU, so the tests see the same picture on every
-// machine and need no GPU
+// machine and need no GPU. On Linux Chrome can only show a WebGPU canvas with
+// Vulkan, which is SwiftShader's as well.
 export async function launch(...args) {
     const executablePath = BROWSERS.find((path) => path && existsSync(path));
     if (!executablePath)
@@ -33,6 +34,7 @@ export async function launch(...args) {
         executablePath,
         headless: true,
         args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader', '--enable-unsafe-webgpu',
+               ...(process.platform === 'linux' ? ['--enable-features=Vulkan', '--use-vulkan=swiftshader'] : []),
                '--mute-audio', '--autoplay-policy=no-user-gesture-required',
                ...(process.env.CI ? ['--no-sandbox'] : []), ...args],
     });
@@ -233,8 +235,10 @@ export const canvasShown = (target) => target.evaluate(() => {
 
 // The largest step between neighboring columns of the player as shown on
 // screen, in 8-bit codes, averaged over rows so dithering and grain mostly
-// cancel out: a bit over 1 for the bands as they are
-export async function largestStep(page, left = 40, right = 600) {
+// cancel out: a bit over 1 for the bands as they are. rise is how much
+// brighter the last column is than the first, about 1 per 28 columns for the
+// video and 0 for a blank picture, which has no steps either.
+export async function measure(page, left = 40, right = 600) {
     const png = await page.screenshot({ encoding: 'base64', clip: { x: 0, y: 40, width: 640, height: 240 } });
     return page.evaluate(async (png, left, right) => {
         const image = await createImageBitmap(new Blob([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))]));
@@ -247,9 +251,9 @@ export async function largestStep(page, left = 40, right = 600) {
                 sum += data[(y * width + x) * 4 + 1];
             return sum / height;
         });
-        let largest = 0;
+        let step = 0;
         for (let x = left; x < right; x++)
-            largest = Math.max(largest, Math.abs(columns[x + 1] - columns[x]));
-        return largest;
+            step = Math.max(step, Math.abs(columns[x + 1] - columns[x]));
+        return { step, rise: columns[right] - columns[left] };
     }, png, left, right);
 }

@@ -117,5 +117,5 @@ test('a stored value it can\'t read is ignored', async () => {
     assert.deepEqual(page.errors, []);
     await press(page, 'd');
     await until('a change to be saved', () => { try { return enabled(manager) === false; } catch (e) { return false; } });
-    assert.equal(await canvasShown(page), false);
+    await until('the canvas to go', async () => !await canvasShown(page));
 });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.21.0
+// @version      1.21.1
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -79,7 +79,7 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.21.0'; // keep in sync with @version
+    const VERSION = '1.21.1'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
@@ -2090,7 +2090,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                     if (m.type === 'error')
                         console.error(`[yt-deband] WGSL ${name} ${m.lineNum}:${m.linePos}: ${m.message}`);
                 }
-            });
+            }, () => {}); // the device was lost, which watchDevice() handles
             const bindings = [...code.matchAll(/@binding\((\d+)\) var(<uniform>)? (\w+): (\w+)/g)]
                 .map(([, binding, uniform, name, type]) => ({ binding: +binding, name, type: uniform ? 'uniform' : type }));
             const layout = device.createBindGroupLayout({
@@ -2564,11 +2564,19 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     }
 
     // A lost device (driver reset, GPU process crash) is set up again on a new
-    // canvas; an error stops the renderer
+    // canvas, unless that one is soon lost too; an error stops the renderer.
+    // The reason isn't looked at: Chrome also says "destroyed" where it can't
+    // show a WebGPU canvas, which stays blank over the video then. Renderers
+    // let go of here are no longer the debander by the time this runs.
+    let deviceLost = -Infinity;
     function watchDevice(d) {
         d.device.lost.then((info) => {
-            if (debander !== d || info.reason === 'destroyed')
+            if (debander !== d)
                 return;
+            const now = performance.now(), again = now - deviceLost < 30000;
+            deviceLost = now;
+            if (again)
+                return webgpuFailed('The browser dropped it twice: ' + info.message);
             console.warn('[yt-deband] WebGPU device lost:', info.message);
             attach(video);
         });

@@ -425,8 +425,9 @@ default) uses WebGL2, or WebGL1 where the browser has no WebGL2.
 - Each video frame is debanded once. In Firefox it is done twice, on two display
   frames in a row, because Firefox doesn't tell exactly when the picture changes.
 - If the browser takes the GPU away (a driver reset, say), the renderer is set
-  up again. If WebGPU fails while rendering, the panel says so, and picking
-  Auto goes back to WebGL.
+  up again. If WebGPU fails while rendering, or is taken away twice within half
+  a minute, the video plays as it is and the panel says so. Picking Auto goes
+  back to WebGL.
 
 Nothing is drawn while debanding is off, while the player is scrolled out of
 view, or while the video plays in the browser's own picture-in-picture window

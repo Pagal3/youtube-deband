@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { Manager, WATCH, canvasShown, inPanel, largestStep, launch, open, press, savedSettings, statusOf, until } from './helpers.mjs';
+import { Manager, WATCH, canvasShown, inPanel, launch, measure, open, press, savedSettings, statusOf, until } from './helpers.mjs';
 
 let browser;
 before(async () => { browser = await launch(); });
@@ -17,11 +17,11 @@ const MODES = [
 
 // A page whose panel shows what is drawn, hidden from the pictures taken. It is
 // closed with test t, also when that fails: left open it slows down the rest.
-async function watch(t, settings) {
+async function watch(t, settings, head = '') {
     const manager = new Manager('sync', { 'yt-deband-settings': savedSettings(settings) });
     const context = await browser.createBrowserContext();
     t.after(() => context.close());
-    const page = await open(context, WATCH, { manager });
+    const page = await open(context, WATCH, { manager, head });
     await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
     await press(page, 'b');
     await page.evaluate(() => { document.querySelector('.yt-deband-panel').style.opacity = '0'; });
@@ -35,15 +35,27 @@ const drawing = (page, api, details = () => true) => until(`${api} to draw`, asy
            details(await (await inPanel(page, '.now')).evaluate((e) => e.textContent));
 });
 
-// Whether the picture shows the bands or not, a few frames from now at most:
-// the screen lags a little behind what the page says
-async function shows(page, bands, what, ...columns) {
-    let step;
+// Whether the picture is there and shows the bands or not, a few frames from
+// now at most: the screen lags a little behind what the page says
+async function shows(page, bands, what, left = 40, right = 600) {
+    let step, rise;
     await until('', async () => {
-        step = await largestStep(page, ...columns);
-        return bands ? step > 1.9 : step < 0.5;
-    }, 2000).catch(() => assert.fail(`${what}: steps of ${step.toFixed(2)}`));
+        ({ step, rise } = await measure(page, left, right));
+        return rise > (right - left) / 64 && (bands ? step > 1.9 : step < 0.5);
+    }, 2000).catch(() => assert.fail(`${what}: steps of ${step.toFixed(2)}, brighter by ${rise.toFixed(1)} from left to right`));
 }
+
+// Split view: the bands on the left, none on the right
+async function showsSplit(page, what) {
+    await shows(page, true, `${what}, left half of split view`, 40, 300);
+    await shows(page, false, `${what}, right half of split view`, 340, 600);
+}
+
+const hasWebGPU = (page) => page.evaluate(async () => {
+    const adapter = navigator.gpu && await navigator.gpu.requestAdapter();
+    return !!adapter && /swiftshader/i.test(adapter.info.architecture + adapter.info.description);
+});
+const NO_WEBGPU = 'this browser has no WebGPU on the CPU';
 
 test('the browser renders on the CPU', async () => {
     const page = await browser.newPage();
@@ -58,28 +70,31 @@ test('the browser renders on the CPU', async () => {
 // Snapping rounds luma back to the video's own codes, which the browser's RGB
 // can't show. The picture has to end up with that luma, or the browser's
 // rounding comes back as steps where one code became two.
+//
+// Split view goes on and off in every mode, as the video stands still: a
+// canvas that no longer changes would look just as smooth.
 for (const [backend, api] of [['webgl2', 'WebGL2'], ['webgl1', 'WebGL1'], ['webgpu', 'WebGPU']]) {
     for (const snap of [false, true]) {
         test(`${api} smooths the bands in every mode${snap ? ' that snaps luma' : ''}`, async (t) => {
             const settings = { ...STRONG, backend, snap };
             const { manager, page } = await watch(t, { ...settings, enabled: false });
-            if (backend === 'webgpu' && !await page.evaluate(async () => {
-                const adapter = navigator.gpu && await navigator.gpu.requestAdapter();
-                return !!adapter && /swiftshader/i.test(adapter.info.architecture + adapter.info.description);
-            }))
-                return t.skip('this browser has no WebGPU on the CPU');
+            if (backend === 'webgpu' && !await hasWebGPU(page))
+                return t.skip(NO_WEBGPU);
             await shows(page, true, 'the video itself');
             const failed = [];
             for (const [name, mode] of MODES) {
                 const overlay = mode.algo === 'fastest', single = mode.algo === 'fast';
                 if (snap && (overlay || single))
                     continue; // they don't
-                await manager.set('yt-deband-settings', savedSettings({ ...settings, ...mode, enabled: true }));
+                const use = (split) => manager.set('yt-deband-settings', savedSettings({ ...settings, ...mode, split, enabled: true }));
+                await use(true);
                 const chroma = { cfl: 'CfL chroma', 'cfl-lite': 'CfL Lite chroma' }[mode.chroma];
                 // Fastest is always drawn with WebGL
                 await drawing(page, overlay ? 'WebGL' : api, (details) =>
                     details.includes('overlay') === overlay && details.includes('single pass') === single &&
                     (chroma ? details.includes(chroma) : !details.includes('CfL')));
+                await showsSplit(page, name).catch((e) => failed.push(e.message));
+                await use(false);
                 await shows(page, false, name).catch((e) => failed.push(e.message));
             }
             assert.deepEqual(failed, []);
@@ -88,11 +103,37 @@ for (const [backend, api] of [['webgl2', 'WebGL2'], ['webgl1', 'WebGL1'], ['webg
     }
 }
 
-test('split view leaves the left half as it is', async (t) => {
-    const { page } = await watch(t, { ...STRONG, snap: false, split: true });
-    await drawing(page, 'WebGL2');
-    await shows(page, false, 'the right half', 340, 600);
-    await shows(page, true, 'the left half', 40, 300);
+// Chrome does this by itself where it can't show a WebGPU canvas
+test('WebGPU starts over when the browser drops it, and gives up the second time', async (t) => {
+    const settings = { ...STRONG, snap: false, backend: 'webgpu' };
+    const { manager, page } = await watch(t, settings, `<script>
+        window.devices = [];
+        if (window.GPUAdapter) {
+            const { requestDevice } = GPUAdapter.prototype;
+            GPUAdapter.prototype.requestDevice = async function (...args) {
+                const device = await requestDevice.apply(this, args);
+                window.devices.push(device);
+                return device;
+            };
+        }
+    </script>`);
+    if (!await hasWebGPU(page))
+        return t.skip(NO_WEBGPU);
+    const devices = () => page.evaluate(() => window.devices.length);
+    const drop = () => page.evaluate(() => window.devices.at(-1).destroy());
+    await drawing(page, 'WebGPU');
+    await shows(page, false, 'at first');
+    await drop();
+    await until('WebGPU to start over', async () => await devices() === 2);
+    await manager.set('yt-deband-settings', savedSettings({ ...settings, split: true }));
+    await drawing(page, 'WebGPU');
+    await showsSplit(page, 'started over');
+    await drop();
+    await until('the error', async () => /^Error: WebGPU failed/.test(await statusOf(page)));
+    assert.equal(await canvasShown(page), false);
+    await shows(page, true, 'the video itself');
+    assert.equal(await devices(), 2);
+    assert.deepEqual(page.errors, []);
 });
 
 test('switching debanding off shows the video itself', async (t) => {
