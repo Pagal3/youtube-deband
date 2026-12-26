@@ -2,3 +2,6 @@
 /mpv/
 /libplacebo/
 /glsl-chroma-from-luma-prediction/
+
+# Installed by npm for the tests
+/node_modules/

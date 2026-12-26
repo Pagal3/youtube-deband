@@ -1,0 +1,16 @@
+{
+  "name": "youtube-deband",
+  "private": true,
+  "description": "Tests for youtube-deband.user.js, which itself needs no build step",
+  "license": "LGPL-2.1-or-later",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "test:live": "node test/live.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "25.9.0"
+  }
+}

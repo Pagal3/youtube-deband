@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.20.0
+// @version      1.21.0
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -12,7 +12,11 @@
 // @homepageURL  https://github.com/Pagal3/youtube-deband
 // @downloadURL  https://raw.githubusercontent.com/Pagal3/youtube-deband/main/youtube-deband.user.js
 // @updateURL    https://raw.githubusercontent.com/Pagal3/youtube-deband/main/youtube-deband.user.js
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addValueChangeListener
+// @grant        GM.getValue
+// @grant        GM.setValue
 // @inject-into  content
 // @run-at       document-start
 // ==/UserScript==
@@ -54,19 +58,28 @@
  * tiny canvases, upscaled smoothly and dithered (see the Ambient mode
  * section).
  *
+ * Picture-in-picture: the browser's own window shows the video itself, so the
+ * script opens one of its own that the video and the canvas move to (see the
+ * Picture-in-picture section).
+ *
  * Hotkeys (default): Ctrl+Alt+D toggles debanding, Ctrl+Alt+B opens the
- * settings panel; both can be re-recorded in the panel. The DB button in the
- * player's control bar also opens the panel.
+ * settings panel, Ctrl+Alt+P picture-in-picture; all can be re-recorded in
+ * the panel. The DB and PiP buttons in the player's control bar also open the
+ * panel and picture-in-picture.
  */
 
 (function () {
     'use strict';
 
+    // Userscript managers put an object of their own in place of window, which
+    // isn't window.top or an element's window
+    const window = document.defaultView;
+
     const STORAGE_KEY = 'yt-deband-settings';
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.20.0'; // keep in sync with @version
+    const VERSION = '1.21.0'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
@@ -87,6 +100,8 @@
         ambient: true,      // redraw YouTube's Ambient mode glow smoothly, without banding
         hotkeyToggle: 'Ctrl+Alt+d',
         hotkeyPanel: 'Ctrl+Alt+b',
+        hotkeyPip: 'Ctrl+Alt+p',
+        pip: true,          // open the debanded picture-in-picture window in place of the browser's own
         split: false,       // left half original, right half debanded
         hintsOff: '',       // modes not to offer a lighter one in, when they can't keep up
         revision: 2,        // of the saved settings, for one-time migrations in loadSettings
@@ -118,13 +133,133 @@
           about: 'For 480p and below or heavily compressed uploads: smooths hard and adds grain to hide the rest. Loses fine texture.' },
     ];
 
+    // ------------------------------------------------------------------
+    // Storage
+    //
+    // The userscript manager keeps what is saved, one copy for every site the
+    // script runs on. localStorage alone wouldn't do: browsers give YouTube
+    // embeds a separate one on each site, and some clear youtube.com's when
+    // they close. It still has a copy to start with, for managers whose
+    // storage only answers later (Greasemonkey, Userscripts), and managers
+    // without any.
+    // ------------------------------------------------------------------
+
+    const STORED = [STORAGE_KEY, PRESETS_KEY, PANEL_POS_KEY];
+    const savedJson = {}; // by key: the JSON saved, or null
+    const savedHere = new Set(); // keys saved since this page loaded
+    // By key: whether the manager's copy took over what www.youtube.com's
+    // localStorage had from before 1.21.0, which kept everything there. Until
+    // then that comes before a copy an embed may have saved.
+    const takenOver = {};
+    const isMainSite = window === window.top && location.hostname === 'www.youtube.com';
+
+    const manager = typeof GM === 'object' && GM || {};
+    const readManager = typeof GM_getValue === 'function' ? GM_getValue : manager.getValue ? (key) => manager.getValue(key) : () => null;
+    const writeManager = typeof GM_setValue === 'function' ? GM_setValue : manager.setValue ? (key, v) => manager.setValue(key, v) : () => {};
+
+    function writeLocal(key) {
+        try {
+            if (savedJson[key] === null)
+                localStorage.removeItem(key);
+            else
+                localStorage.setItem(key, savedJson[key]);
+        } catch (e) { /* storage blocked */ }
+    }
+
+    function shareStored(key) {
+        takenOver[key] = takenOver[key] || isMainSite;
+        try {
+            const done = writeManager(key, JSON.stringify({ json: savedJson[key], takenOver: takenOver[key] }));
+            if (done && done.catch)
+                done.catch(() => {});
+        } catch (e) { /* the extension was updated or removed; kept in this page */ }
+    }
+
+    // Saves JSON, or null for nothing
+    function store(key, json) {
+        savedJson[key] = json;
+        savedHere.add(key);
+        writeLocal(key);
+        shareStored(key);
+    }
+
+    // Takes over the manager's copy, or gives it this site's. Returns whether
+    // that changed what is stored here.
+    function takeShared(key, value) {
+        let copy = null;
+        try {
+            copy = JSON.parse(value);
+        } catch (e) { /* none yet */ }
+        if (isMainSite && savedJson[key] !== null && !(copy && copy.takenOver)) {
+            shareStored(key);
+            return false;
+        }
+        if (!copy || (copy.json !== null && typeof copy.json !== 'string'))
+            return false;
+        takenOver[key] = !!copy.takenOver;
+        if (copy.json === savedJson[key])
+            return false;
+        savedJson[key] = copy.json;
+        writeLocal(key);
+        return true;
+    }
+
+    for (const key of STORED) {
+        savedJson[key] = null;
+        try {
+            savedJson[key] = localStorage.getItem(key);
+        } catch (e) { /* storage blocked */ }
+        try {
+            const value = readManager(key);
+            if (value && value.then) {
+                value.then((v) => {
+                    if (!savedHere.has(key) && takeShared(key, v))
+                        storedChanged(key);
+                }, () => {});
+            } else {
+                takeShared(key, value);
+            }
+        } catch (e) { /* localStorage's, then */ }
+    }
+
+    // Follow changes made in another tab, or an embed. Saving writes every
+    // setting, so a tab left with old ones would undo them. Only one of the two
+    // ways, as one lagging behind the other would bring back old values.
+    if (typeof GM_addValueChangeListener === 'function') {
+        for (const key of STORED) {
+            GM_addValueChangeListener(key, (name, before, value, remote) => {
+                if (remote && takeShared(key, value))
+                    storedChanged(key);
+            });
+        }
+    } else {
+        window.addEventListener('storage', (e) => {
+            if (!STORED.includes(e.key))
+                return;
+            savedJson[e.key] = e.newValue;
+            storedChanged(e.key);
+        });
+    }
+
+    function storedChanged(key) {
+        if (key === PRESETS_KEY) {
+            customPresets = loadPresets();
+            refreshPanel();
+        } else if (key === STORAGE_KEY) {
+            const before = Object.assign({}, settings);
+            Object.assign(settings, loadSettings());
+            tellPage();
+            settingsChanged((k) => settings[k] !== before[k]);
+        }
+    }
+
     const settings = loadSettings();
     let customPresets = loadPresets();
     console.info(`[yt-deband] ${VERSION} running; ${settings.hotkeyPanel} or the DB player button opens the settings`);
 
     function loadSettings() {
         try {
-            const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+            const saved = JSON.parse(savedJson[STORAGE_KEY] || '{}');
             // Before revision 2 the matrix was BT.709 unless set by hand
             if (!(saved.revision >= 2) && saved.matrix === '709')
                 saved.matrix = 'auto';
@@ -135,15 +270,13 @@
     }
 
     function saveSettings() {
-        try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-        } catch (e) { /* storage blocked, keep in memory */ }
+        store(STORAGE_KEY, JSON.stringify(settings));
     }
 
     // The user's presets: [{ name, iterations, threshold, range, grain }]
     function loadPresets() {
         try {
-            const saved = JSON.parse(localStorage.getItem(PRESETS_KEY) || '[]');
+            const saved = JSON.parse(savedJson[PRESETS_KEY] || '[]');
             return saved.filter((p) => p && typeof p.name === 'string' &&
                                        PRESET_KEYS.every((k) => typeof p[k] === 'number'));
         } catch (e) {
@@ -152,23 +285,8 @@
     }
 
     function savePresets() {
-        try {
-            localStorage.setItem(PRESETS_KEY, JSON.stringify(customPresets));
-        } catch (e) { /* storage blocked, keep in memory */ }
+        store(PRESETS_KEY, JSON.stringify(customPresets));
     }
-
-    // Follow changes made in another tab. Saving writes every setting, so a
-    // tab left with old ones would undo them.
-    window.addEventListener('storage', (e) => {
-        if (e.key === PRESETS_KEY) {
-            customPresets = loadPresets();
-            refreshPanel();
-        } else if (e.key === STORAGE_KEY) {
-            const before = Object.assign({}, settings);
-            Object.assign(settings, loadSettings());
-            settingsChanged((key) => settings[key] !== before[key]);
-        }
-    });
 
     // ------------------------------------------------------------------
     // Shaders
@@ -266,7 +384,9 @@ vec3 dycc2rgb(vec3 d) {
     float r = y + (2.0 - 2.0 * kr) * cr;
     float b = y + (2.0 - 2.0 * kb) * cb;
     return vec3(r, (y - kr * r - kb * b) / kg, b);
-}`;
+}
+// Luma on the video's own 8-bit code grid, which the browser's RGB rounds off
+float snapLuma(float y) { return floor(y * 255.0 + 0.5) / 255.0; }`;
 
     // Full resolution luma plane
     const FS_PREP_Y = YCC + `
@@ -276,7 +396,7 @@ uniform bool u_snap;
 void main() {
     float y = rgb2ycc(TEX(u_src, gl_FragCoord.xy / u_srcSize).rgb).x;
     if (u_snap)
-        y = floor(y * 255.0 + 0.5) / 255.0;
+        y = snapLuma(y);
     FRAG = storePlane(vec2(y, 0.0));
 }`;
 
@@ -520,6 +640,8 @@ vec4 finish(vec3 rgb) {
     // change to RGB, dither, flip onto the canvas. Only the change is added on
     // top of the source pixel, so the lossy RGB -> 4:2:0 -> RGB round trip
     // never shows up where nothing was debanded (e.g. sharp colored edges).
+    // Snapping changes luma too: without that change the source pixel would
+    // bring back the browser's rounding, a step where it made one code two.
     // lumaDelta is the expression for the luma change at plane pixel p.
     // upscale is code for chroma upscaling that replaces the browser's (see
     // UPSCALE_CFL), or empty.
@@ -527,6 +649,7 @@ vec4 finish(vec3 rgb) {
 uniform sampler2D u_c, u_src;
 uniform vec2 u_size, u_csize;
 uniform float u_split;
+uniform bool u_snap;
 ${upscale}
 void main() {
     vec2 p = vec2(floor(gl_FragCoord.x), u_size.y - 1.0 - floor(gl_FragCoord.y));
@@ -535,12 +658,15 @@ void main() {
     if (p.x >= u_split * u_size.x) {
         vec2 cuv = (p + 0.5) / (2.0 * u_csize);
         vec2 dc = loadPlaneLinear(u_c, cuv, u_csize) - DELTA_BIAS;
+        float dy = ${lumaDelta};
+        vec3 ycc = rgb2ycc(rgb);
+        if (u_snap)
+            dy += snapLuma(ycc.x) - ycc.x;
 #ifdef UPSCALE_CHROMA
         // The change from the browser's upscaled chroma is a chroma change too
-        vec3 ycc = rgb2ycc(rgb);
         dc += upscaleChroma(p, uv, ycc.x) - ycc.yz;
 #endif
-        rgb += dycc2rgb(vec3(${lumaDelta}, dc));
+        rgb += dycc2rgb(vec3(dy, dc));
     }
     FRAG = finish(rgb);
 }`;
@@ -954,6 +1080,7 @@ fn dycc2rgb(d: vec3f) -> vec3f {
     let b = y + (2.0 - 2.0 * kb) * cb;
     return vec3f(r, (y - kr * r - kb * b) / kg, b);
 }
+fn snapLuma(y: f32) -> f32 { return floor(y * 255.0 + 0.5) / 255.0; }
 
 // The canvas pixel at fc: dithered to 8 bits if asked, clamped, opaque
 fn finish(fc: vec2f, rgb: vec3f) -> vec4f {
@@ -995,7 +1122,7 @@ fn srcLinear(uv: vec2f) -> vec3f {
 @fragment fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
     var y = rgb2ycc(srcPixel(fc.xy / P.srcSize)).x;
     if (P.snap != 0u) {
-        y = floor(y * 255.0 + 0.5) / 255.0;
+        y = snapLuma(y);
     }
     return vec4f(y, 0.0, 0.0, 1.0);
 }`;
@@ -1119,12 +1246,16 @@ fn deband(px: vec2f) -> vec2f {
     var rgb = srcPixel(uv);
     if (p.x >= P.split * P.size.x) {
         var dc = planeLinear(u_c, (p + 0.5) / (2.0 * P.csize));
+        var dy = deband(p).x;
+        let ycc = rgb2ycc(rgb);
+        if (P.snap != 0u) {
+            dy += snapLuma(ycc.x) - ycc.x;
+        }
         if (UPSCALE_CHROMA) {
             // The change from the browser's upscaled chroma is a chroma change too
-            let ycc = rgb2ycc(rgb);
             dc += upscaleChroma(p, uv, ycc.x) - ycc.yz;
         }
-        rgb += dycc2rgb(vec3f(deband(p).x, dc));
+        rgb += dycc2rgb(vec3f(dy, dc));
     }
     return finish(fc.xy, rgb);
 }`;
@@ -1336,6 +1467,54 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     };
 
     // ------------------------------------------------------------------
+    // WebGL programs
+    //
+    // Compiling takes up to a quarter of a second for CfL's the first time.
+    // Browsers with KHR_parallel_shader_compile do it in the background and
+    // say when it is done, as long as nothing else is asked about a program
+    // before: that freezes the page until it is. Without the extension even
+    // asking whether it is done would, so there they count as done.
+    // ------------------------------------------------------------------
+
+    // Starts compiling a program, with its attribute a_pos at 0
+    function startProgram(gl, vs, fs) {
+        const parallel = gl.getExtension('KHR_parallel_shader_compile');
+        const prog = gl.createProgram();
+        const shaders = [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]].map(([type, source]) => {
+            const sh = gl.createShader(type);
+            gl.shaderSource(sh, source);
+            gl.compileShader(sh);
+            gl.attachShader(prog, sh);
+            return sh;
+        });
+        gl.bindAttribLocation(prog, 0, 'a_pos');
+        gl.linkProgram(prog);
+        return { prog, shaders, parallel, loc: null };
+    }
+
+    function programDone(gl, p) {
+        return !!p.loc || !p.parallel || gl.getProgramParameter(p.prog, p.parallel.COMPLETION_STATUS_KHR);
+    }
+
+    // Checks a program the first time and looks up its uniforms, as p.loc
+    function finishProgram(gl, p) {
+        if (p.loc)
+            return p;
+        if (!gl.getProgramParameter(p.prog, gl.LINK_STATUS)) {
+            const failed = p.shaders.find((sh) => !gl.getShaderParameter(sh, gl.COMPILE_STATUS));
+            throw new Error(failed ? 'Shader compile failed: ' + gl.getShaderInfoLog(failed)
+                : 'Program link failed: ' + gl.getProgramInfoLog(p.prog));
+        }
+        p.loc = {};
+        const n = gl.getProgramParameter(p.prog, gl.ACTIVE_UNIFORMS);
+        for (let i = 0; i < n; i++) {
+            const { name } = gl.getActiveUniform(p.prog, i);
+            p.loc[name] = gl.getUniformLocation(p.prog, name);
+        }
+        return p;
+    }
+
+    // ------------------------------------------------------------------
     // WebGL renderer
     // ------------------------------------------------------------------
 
@@ -1432,34 +1611,27 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                    'RGBA8 upload' + CHROMA_DESCRIPTION[this.chroma];
         }
 
-        prog(name) {
-            return this.progs[name] || (this.progs[name] = this.program(this.vs, this.fsHeader + PROGRAMS[name]));
+        // The programs renderFrame() uses with settings s
+        programs(s) {
+            if (s.algo === 'fast')
+                return ['fast'];
+            const algo = s.algo === 'gpu' ? 'legacy' : 'next';
+            return ['prepY', 'prepC', ...(s.chroma === 'cfl' ? ['prepYL', 'cfl'] : []),
+                    algo + 'C', algo + 'Final' + (FINAL_CHROMA[s.chroma] || '')];
         }
 
-        program(vsSrc, fsSrc) {
-            const gl = this.gl;
-            const compile = (type, src) => {
-                const sh = gl.createShader(type);
-                gl.shaderSource(sh, src);
-                gl.compileShader(sh);
-                if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS))
-                    throw new Error('Shader compile failed: ' + gl.getShaderInfoLog(sh));
-                return sh;
-            };
-            const prog = gl.createProgram();
-            gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
-            gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
-            gl.bindAttribLocation(prog, 0, 'a_pos');
-            gl.linkProgram(prog);
-            if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
-                throw new Error('Program link failed: ' + gl.getProgramInfoLog(prog));
-            const loc = {};
-            const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
-            for (let i = 0; i < n; i++) {
-                const name = gl.getActiveUniform(prog, i).name;
-                loc[name] = gl.getUniformLocation(prog, name);
-            }
-            return { prog, loc };
+        // Whether those are compiled; starts compiling the ones that aren't
+        compiled(s) {
+            return this.programs(s).map((name) => this.started(name)).every((p) => programDone(this.gl, p));
+        }
+
+        started(name) {
+            return this.progs[name] ||
+                   (this.progs[name] = startProgram(this.gl, this.vs, this.fsHeader + PROGRAMS[name]));
+        }
+
+        prog(name) {
+            return finishProgram(this.gl, this.started(name));
         }
 
         // Some drivers expose the extensions but can't render to the format
@@ -1725,6 +1897,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             ], (loc) => {
                 setDeband(loc, this.yPrep, 16 / 255);
                 setOutput(loc);
+                gl.uniform1i(loc.u_snap, s.snap ? 1 : 0);
                 gl.uniform2f(loc.u_size, this.w, this.h);
                 gl.uniform2f(loc.u_csize, this.cDelta.w, this.cDelta.h);
             });
@@ -1776,6 +1949,10 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
         get description() {
             return `${this.api}, ${this.canvas.width}\u00d7${this.canvas.height} overlay on the browser's own video`;
+        }
+
+        programs() {
+            return ['fastest'];
         }
 
         renderFrame(video, s, k) {
@@ -1880,8 +2057,27 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             this.device.destroy();
         }
 
-        // The program name rendering to format. Its bind group layout comes
-        // from the bindings the code declares, used or not.
+        lumaFormat(s) {
+            return s.algo === 'fast' ? null : s.snap && s.algo !== 'gpu' ? 'r8unorm' : 'r16float';
+        }
+
+        // As WebGLDebander's, each with the format it renders to
+        programs(s) {
+            if (s.algo === 'fast')
+                return [['fast', this.format]];
+            const algo = s.algo === 'gpu' ? 'legacy' : 'next';
+            return [['prepY', this.lumaFormat(s)], ['prepC', 'rg16float'],
+                    ...(s.chroma === 'cfl' ? [['prepYL', 'r16float'], ['cfl', 'rg16float']]
+                        : s.chroma === 'cfl-lite' ? [['prepC', 'r16float']] : []),
+                    [algo + 'C', 'rg16float'], [algo + 'Final' + (FINAL_CHROMA[s.chroma] || ''), this.format]];
+        }
+        compiled(s) {
+            return this.programs(s).map(([name, format]) => this.pipeline(name, format)).every((p) => p.pipeline);
+        }
+
+        // The program name rendering to format, whose pipeline is null until
+        // it is compiled. Its bind group layout comes from the bindings the
+        // code declares, used or not.
         pipeline(name, format) {
             const key = name + ' ' + format;
             if (this.pipelines[key])
@@ -1903,12 +2099,17 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                         : type === 'sampler' ? { sampler: {} }
                             : type === 'texture_external' ? { externalTexture: {} } : { texture: {} })),
             });
-            const pipeline = device.createRenderPipeline({
+            const descriptor = {
                 layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
                 vertex: { module, entryPoint: 'vs' },
                 fragment: { module, entryPoint: 'fs', targets: [{ format }] },
-            });
-            return (this.pipelines[key] = { pipeline, layout, bindings });
+            };
+            const p = this.pipelines[key] = { pipeline: null, layout, bindings };
+            // For use now, which freezes the page. It also reports what is
+            // wrong with one that fails.
+            p.wait = () => p.pipeline || (p.pipeline = device.createRenderPipeline(descriptor));
+            device.createRenderPipelineAsync(descriptor).then((pipeline) => { p.pipeline = pipeline; }, p.wait);
+            return p;
         }
 
         texture(w, h, format, copyDst) {
@@ -1926,7 +2127,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             const fast = s.algo === 'fast';
             // An imported frame needs no texture to copy it into
             const copyFormat = this.external ? null : 'rgba8unorm';
-            const yFormat = fast ? null : s.snap && s.algo !== 'gpu' ? 'r8unorm' : 'r16float';
+            const yFormat = this.lumaFormat(s);
             const chroma = !fast && (s.chroma === 'cfl' || s.chroma === 'cfl-lite') ? s.chroma : 'browser';
             if (w === this.w && h === this.h && copyFormat === this.copyFormat && yFormat === this.yFormat &&
                 chroma === this.chroma)
@@ -2018,7 +2219,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                         loadOp: 'clear', storeOp: 'store',
                     }],
                 });
-                rp.setPipeline(p.pipeline);
+                rp.setPipeline(p.wait());
                 rp.setBindGroup(0, group);
                 rp.draw(3);
                 rp.end();
@@ -2053,7 +2254,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 pass((legacy ? 'legacyFinal' : 'nextFinal') + FINAL_CHROMA[this.chroma], null,
                      Object.assign({ u_tex: this.yPrep.view, u_c: this.cDelta.view }, upscaleInputs),
                      Object.assign(deband(this.yPrep, 16 / 255), output,
-                                   { size: [this.w, this.h], csize: [this.cDelta.w, this.cDelta.h] }));
+                                   { snap: s.snap ? 1 : 0, size: [this.w, this.h], csize: [this.cDelta.w, this.cDelta.h] }));
             }
             device.queue.writeBuffer(this.params, 0, this.paramData.buffer, 0, PARAMS_STRIDE * slots);
             if (this.fencing) {
@@ -2083,11 +2284,18 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     let video = null;
     let canvas = null;
     let debander = null;
+    // The window the video is in: this one, or the picture-in-picture one,
+    // whose frames keep coming while this tab is hidden
+    let view = window;
+    // The picture-in-picture window while it is open (see openPip)
+    let pip = null;
     let frameCallbackId = null;
     let rafId = null;
     let boxObservers = [];
     // Render per animation frame instead of per video frame callback
     let perDisplayFrame = false;
+    // Then only when the video's frame count says there is a new one
+    let countFrames = false;
     // Video frame callbacks are available and watched for throttling
     let watchFrames = false;
     let lastPresented = -1;
@@ -2142,7 +2350,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // one more than the rounded picture when that's odd, the extra cut off
     // by the box's edge (DCSurfaceVideo::CalculateSwapChainSize). The canvas
     // follows, or the picture's right or bottom edge moves when toggling.
-    const evenVideoOverlay = /Windows/.test(navigator.userAgent) && /Firefox\//.test(navigator.userAgent);
+    const isFirefox = /Firefox\//.test(navigator.userAgent);
+    const evenVideoOverlay = /Windows/.test(navigator.userAgent) && isFirefox;
     // Video frame callbacks in the current second and how many saw
     // presentedFrames skip ahead, and seconds in a row that called for the
     // other render mode
@@ -2168,7 +2377,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     }
 
     // Adds a short-lived message to the page, in the fullscreen element if
-    // there is one, as only that is drawn then
+    // there is one, as only that is drawn then, or to the picture-in-picture
+    // window while the video is there
     function addMessage(text, ms, style) {
         const n = document.createElement('div');
         n.textContent = text;
@@ -2177,7 +2387,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             position: 'fixed', zIndex: '2147483647', color: '#fff', padding: '8px 12px', borderRadius: '6px',
             font: '13px/1.4 system-ui, sans-serif', pointerEvents: 'none',
         }, style);
-        (document.fullscreenElement || document.body || document.documentElement).append(n);
+        (pip ? pip.window.document.body : document.fullscreenElement || document.body || document.documentElement).append(n);
         setTimeout(() => n.remove(), ms);
         return n;
     }
@@ -2193,7 +2403,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     function showToast(text) {
         if (toast)
             toast.remove();
-        const box = video && onScreen ? video.getBoundingClientRect() : { left: 0, top: 0, width: window.innerWidth };
+        const box = video && onScreen ? video.getBoundingClientRect() : { left: 0, top: 0, width: view.innerWidth };
         toast = addMessage(text, 1200, {
             left: box.left + box.width / 2 + 'px', top: Math.max(box.top, 0) + 32 + 'px', transform: 'translateX(-50%)',
             padding: '8px 16px', borderRadius: '18px', background: 'rgba(0, 0, 0, 0.7)', fontSize: '15px', fontWeight: '500',
@@ -2212,6 +2422,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     function attach(v) {
         detach();
         video = v;
+        view = v.ownerDocument.defaultView || window;
         overlay = settings.algo === 'fastest';
         const c = canvas = document.createElement('canvas');
         canvas.className = 'yt-deband-canvas';
@@ -2237,6 +2448,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         });
         for (const ev of RENDER_EVENTS)
             v.addEventListener(ev, requestRender);
+        v.addEventListener('enterpictureinpicture', takeOverPip);
         // While paused nothing redraws, so follow the video's box separately
         // (theater mode and fullscreen resize and move it; YouTube sets
         // left/top in its inline style)
@@ -2252,11 +2464,13 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 requestRender();
             onScreen = now;
         }, { rootMargin: '200px' });
-        inView.observe(v);
+        if (view === window)
+            inView.observe(v);
         onScreen = true;
         boxObservers = [resize, style, inView];
         // Throttled callbacks still come as often as the overlay updates
-        watchFrames = !!v.requestVideoFrameCallback && (overlay || !coarseTimers);
+        countFrames = isFirefox && !coarseTimers && !overlay && !!v.getVideoPlaybackQuality;
+        watchFrames = !!v.requestVideoFrameCallback && (overlay || !(coarseTimers || countFrames));
         perDisplayFrame = !watchFrames;
         resetFrameWatch();
         createDebander();
@@ -2268,12 +2482,16 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             return;
         for (const ev of RENDER_EVENTS)
             video.removeEventListener(ev, requestRender);
+        video.removeEventListener('enterpictureinpicture', takeOverPip);
         if (frameCallbackId !== null && video.cancelVideoFrameCallback)
             video.cancelVideoFrameCallback(frameCallbackId);
-        if (rafId !== null)
-            cancelAnimationFrame(rafId);
-        clearTimeout(overlayTimer);
-        frameCallbackId = rafId = overlayTimer = null;
+        // A picture-in-picture window closing takes its callbacks with it
+        for (const id of [rafId, renderRequest]) {
+            if (id !== null)
+                view.cancelAnimationFrame(id);
+        }
+        view.clearTimeout(overlayTimer);
+        frameCallbackId = rafId = renderRequest = overlayTimer = null;
         load.reset();
         for (const o of boxObservers)
             o.disconnect();
@@ -2318,6 +2536,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 watchDevice(d);
             setStatus(`Ready on ${d.api}`, d.description);
             requestRender();
+            d.compiled(settings); // starts on its shaders before there is a frame
         }, (e) => {
             if (creating !== token)
                 return;
@@ -2369,12 +2588,20 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     }
 
     // Render on every new video frame with requestVideoFrameCallback.
-    // Fingerprinting protection (Tor/Mullvad Browser) throttles those
-    // callbacks to ~20 Hz while the video keeps playing at its full rate, so
-    // presentedFrames skips frames. That is detected up front from coarse
-    // timers; then render on every animation frame while playing instead
-    // (each upload takes whatever frame is current). currentTime can't detect
-    // new frames either, as it is rounded the same way.
+    //
+    // Firefox only gives about 25 of those callbacks a second, too few even
+    // for 24 fps, and often a little before the picture changes. So there a
+    // look at the video's frame count on every animation frame says when to
+    // render. The count runs up to one display frame ahead of the picture an
+    // upload gets, so each new frame is rendered twice, on the display frame
+    // that finds it and on the next. In tests with numbered frames at 60 to
+    // 280 Hz that missed none, and showed an old one for about 1% of the time.
+    //
+    // Fingerprinting protection (Tor/Mullvad Browser) slows the callbacks too
+    // and makes the count up (30 a second, whatever the video), which is known
+    // up front from coarse timers. Then every animation frame is rendered
+    // while playing (each upload takes whatever frame is current). currentTime
+    // can't detect new frames either, as it is rounded the same way.
     //
     // As a fallback the callbacks are watched for skips, and keep being
     // watched while rendering per display frame. Throttling skips steadily,
@@ -2392,20 +2619,36 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             frameCallbackId = video.requestVideoFrameCallback(onVideoFrame);
         if (perDisplayFrame && rafId === null) {
             let lastTime = -1, lastDraw = -1e9;
+            // The frame count last seen, and how many draws are still due for
+            // it: the second one, which only counts as a frame of its own if
+            // the video moved on by more than one
+            let lastCount = -1, again = false, skipped = false;
             const tick = (now) => {
                 rafId = null;
                 if (!settings.enabled)
                     return;
-                rafId = requestAnimationFrame(tick);
+                rafId = view.requestAnimationFrame(tick);
                 if (overlay && now - lastDraw < OVERLAY_INTERVAL)
                     return;
                 lastDraw = now;
-                if (video && (!video.paused || video.currentTime !== lastTime)) {
-                    lastTime = video.currentTime;
+                if (!video || (video.paused && video.currentTime === lastTime))
+                    return;
+                lastTime = video.currentTime;
+                const count = countFrames && !video.paused ? video.getVideoPlaybackQuality().totalVideoFrames : 0;
+                // It stays 0 where Firefox's video statistics are turned off
+                if (!count) {
                     draw();
+                } else if (count !== lastCount) {
+                    skipped = lastCount >= 0 && count - lastCount > 1;
+                    lastCount = count;
+                    again = true;
+                    draw();
+                } else if (again) {
+                    again = false;
+                    draw(!skipped);
                 }
             };
-            rafId = requestAnimationFrame(tick);
+            rafId = view.requestAnimationFrame(tick);
         }
     }
 
@@ -2417,7 +2660,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         // the page a rendering update for every frame in between
         if (overlay) {
             draw();
-            overlayTimer = setTimeout(() => {
+            overlayTimer = view.setTimeout(() => {
                 overlayTimer = null;
                 schedule();
             }, OVERLAY_INTERVAL);
@@ -2435,9 +2678,9 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         if (now - frameWindow.since >= 1000) {
             if (frameWindow.callbacks >= 10) {
                 // At 20 Hz, 24 fps video skips in 1 callback of 5, 60 fps in
-                // all; Firefox 159 gives about 25 a second. More callbacks
-                // than that with skips is a busy computer, which drawing more
-                // often would only slow down further.
+                // all. More callbacks than 30 a second with skips is a busy
+                // computer, which drawing more often would only slow down
+                // further.
                 const rate = frameWindow.callbacks * 1000 / (now - frameWindow.since);
                 const throttled = rate <= 30 && frameWindow.skips * 6 >= frameWindow.callbacks;
                 modeStreak = throttled !== perDisplayFrame ? modeStreak + 1 : 0;
@@ -2445,7 +2688,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                     modeStreak = 0;
                     perDisplayFrame = throttled;
                     if (!throttled) {
-                        cancelAnimationFrame(rafId);
+                        view.cancelAnimationFrame(rafId);
                         rafId = null;
                     }
                     console.info(throttled
@@ -2476,7 +2719,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     function syncBox() {
         if (!video || !canvas)
             return;
-        const cs = getComputedStyle(video);
+        const cs = view.getComputedStyle(video);
         const box = video.getBoundingClientRect();
         const vw = video.videoWidth, vh = video.videoHeight;
         let w = box.width, h = box.height;
@@ -2492,7 +2735,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         const [px, py] = cs.objectPosition.split(' ');
         const offset = (v, free) => (v && v.endsWith('%') ? free * parseFloat(v) / 100
             : v && v.endsWith('px') ? parseFloat(v) : free / 2);
-        const dpr = devicePixels || window.devicePixelRatio || 1;
+        // The picture-in-picture window may be on a screen with other scaling
+        const dpr = (view.devicePixelRatio === window.devicePixelRatio && devicePixels) || view.devicePixelRatio || 1;
         const device = (v) => Math.round(v * dpr);
         const snap = (v) => device(v) / dpr;
         const x = box.left + offset(px, box.width - w), y = box.top + offset(py, box.height - h);
@@ -2522,7 +2766,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     function requestRender() {
         if (renderRequest !== null)
             return;
-        renderRequest = requestAnimationFrame(() => {
+        renderRequest = view.requestAnimationFrame(() => {
             renderRequest = null;
             draw();
         });
@@ -2536,6 +2780,11 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         if (video.videoWidth > debander.maxSize || video.videoHeight > debander.maxSize)
             return `${video.videoWidth}x${video.videoHeight} video exceeds this browser's ` +
                    `${debander.maxSize}px texture limit (fingerprinting protection). Use 1080p or lower.`;
+        // YouTube draws the view into these on a canvas over the video. In the
+        // picture-in-picture window the video is on its own.
+        const player = !pip && playerOf();
+        if (player && player.classList.contains('ytp-webgl-spherical'))
+            return '360\u00b0 or VR video, whose view YouTube draws itself, over the video.';
         if (streamColor().hdr)
             return 'HDR video (PQ/HLG or BT.2020); only SDR BT.709/BT.601 is supported.';
         return null;
@@ -2568,7 +2817,9 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         return colorProbe;
     }
 
-    function draw() {
+    // repeat: the frame drawn before may be drawn again (see schedule), which
+    // the rate leaves out
+    function draw(repeat = false) {
         if (!video || !canvas)
             return;
         const ready = settings.enabled && debander && video.readyState >= 2 && video.videoWidth > 0;
@@ -2581,7 +2832,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         if (document.pictureInPictureElement === video) {
             canvas.style.display = 'none';
             if (!status.startsWith('Paused'))
-                setStatus('Paused: picture-in-picture shows the video without debanding');
+                setStatus('Paused: the browser\'s picture-in-picture shows the video without debanding' +
+                          (PIP ? '; the PiP button opens a debanded one' : ''));
             return;
         }
         if (!onScreen)
@@ -2598,13 +2850,26 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             }
             return;
         }
-        syncBox();
-        canvas.style.display = 'block';
         try {
             const t0 = performance.now();
-            debander.render(video, settings, MATRICES[settings.matrix] || MATRICES[streamColor().matrix]);
+            // A mode's shaders compile in the background the first time. Until
+            // they are ready the mode before goes on, or the video plays as it
+            // is where there was none.
+            let s = settings;
+            if (debander.compiled(settings)) {
+                debander.last = { algo: settings.algo, chroma: settings.chroma, snap: settings.snap };
+            } else {
+                requestRender();
+                if (!debander.last)
+                    return;
+                s = Object.assign({}, settings, debander.last);
+            }
+            syncBox();
+            canvas.style.display = 'block';
+            debander.render(video, s, MATRICES[settings.matrix] || MATRICES[streamColor().matrix]);
             const t1 = performance.now();
-            stats.count++;
+            if (!repeat)
+                stats.count++;
             stats.cpu += t1 - t0;
             const working = `Debanding ${debander.w}\u00d7${debander.h}`;
             if (video.paused) {
@@ -2619,7 +2884,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                     load.check(known ? rate : 0, t1);
                 setStatus(`${working}${known && !overlay ? ` at ${rate.toFixed(0)} fps` : ''} on ${debander.api}`,
                           `${debander.description}, ${overlay ? (known ? `updated ${rate.toFixed(0)} times a second` : 'updated')
-                              : `drawn per ${perDisplayFrame ? 'display' : 'video'} frame`}, ` +
+                              : `drawn per ${perDisplayFrame && !countFrames ? 'display' : 'video'} frame`}, ` +
                           `${(stats.cpu / stats.count).toFixed(2)} ms of CPU time each`);
                 stats.count = 0;
                 stats.cpu = 0;
@@ -2720,32 +2985,261 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         },
     };
 
-    // "DB" button in the player's control bar that opens the settings panel
+    // Buttons in the player's control bar: DB opens the settings panel, PiP
+    // the picture-in-picture window
     function ensurePlayerButton() {
         const controls = document.querySelector('#movie_player .ytp-right-controls');
         if (!controls || controls.querySelector('.yt-deband-button'))
             return;
-        const button = document.createElement('button');
-        button.className = 'ytp-button yt-deband-button';
-        button.textContent = 'DB';
-        Object.assign(button.style, {
-            font: 'bold 13px system-ui, sans-serif', textAlign: 'center', verticalAlign: 'top',
+        const button = (name, text, onclick) => el('button', {
+            type: 'button', className: `ytp-button yt-deband-button ${name}`, textContent: text,
+            style: { font: 'bold 13px system-ui, sans-serif', textAlign: 'center', verticalAlign: 'top' },
+            onclick: (e) => {
+                e.stopPropagation();
+                onclick();
+            },
         });
-        button.addEventListener('click', (e) => {
-            e.stopPropagation();
-            togglePanel();
-        });
-        controls.prepend(button);
+        controls.prepend(button('yt-deband-settings', 'DB', () => togglePanel()),
+                         ...(PIP ? [button('yt-deband-pip', 'PiP', togglePip)] : []));
         refreshPlayerButton();
     }
 
-    // The button is dimmed while debanding is off
+    // The buttons are dimmed while debanding is off
     function refreshPlayerButton() {
         for (const b of document.querySelectorAll('.yt-deband-button')) {
             b.style.color = settings.enabled ? '' : 'rgba(255, 255, 255, 0.45)';
-            b.title = `Deband settings (${formatCombo(settings.hotkeyPanel)})${settings.enabled ? '' : ', debanding is off'}`;
+            const [does, key] = b.classList.contains('yt-deband-pip') ? [pip ? 'Close picture-in-picture' : 'Debanded picture-in-picture', 'hotkeyPip']
+                : ['Deband settings', 'hotkeyPanel'];
+            b.title = `${does} (${formatCombo(settings[key])})${settings.enabled ? '' : ', debanding is off'}`;
             b.setAttribute('aria-label', b.title);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Picture-in-picture
+    //
+    // The browser's own picture-in-picture shows the <video>, so without
+    // debanding. Giving it a second <video> fed from the canvas doesn't help:
+    // Chromium turns such a stream back into 8-bit YCbCr, which brought the
+    // banding back, and fingerprinting protection (Tor/Mullvad) doesn't let a
+    // canvas be captured. So this opens a window of its own (Document
+    // Picture-in-Picture) and moves the video there with the canvas over it,
+    // which works as it does on the page. The player goes on controlling its
+    // <video>, which returns to its place when the window closes.
+    //
+    // Such a window only opens on a click or key press. Chromium says when
+    // its own one opens, from the video's right-click menu say, and that
+    // click still counts, so this one takes its place. Firefox doesn't tell
+    // pages about its button, which stays as it is.
+    // ------------------------------------------------------------------
+
+    const PIP_CSS = `
+html, body { height: 100%; margin: 0; overflow: hidden; background: #000; color: #fff; font: 13px/1.4 Roboto, Arial, system-ui, sans-serif; }
+video {
+    position: absolute !important; left: 0 !important; top: 0 !important; width: 100% !important; height: 100% !important;
+    object-fit: contain !important;
+}
+.captions {
+    position: absolute; left: 4%; right: 4%; bottom: 5%; text-align: center; white-space: pre-line; pointer-events: none;
+    font-size: clamp(12px, 5.5vmin, 40px); transition: bottom 0.15s;
+}
+.captions span { padding: 0.1em 0.4em; background: rgba(8, 8, 8, 0.75); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.bar {
+    position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; gap: 10px; padding: 24px 12px 8px;
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.75)); opacity: 0; transition: opacity 0.15s;
+}
+body:hover .bar, .bar:focus-within, .paused .bar { opacity: 1; }
+body:hover .captions, .paused .captions { bottom: 52px; }
+.bar button { flex: none; width: 32px; height: 32px; padding: 6px; border: 0; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; }
+.bar button:hover { background: rgba(255, 255, 255, 0.2); }
+.bar svg { display: block; width: 20px; height: 20px; fill: currentColor; }
+.bar input { flex: 1; min-width: 0; height: 20px; margin: 0; accent-color: #f03; cursor: pointer; }
+.bar span { flex: none; font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid #3ea6ff; outline-offset: 1px; }
+[hidden] { display: none !important; }
+`;
+
+    // Pages in a frame, such as embeds, can't open one
+    const PIP = window === window.top && window.documentPictureInPicture || null;
+    let pipOpening = false;
+
+    // The player the video belongs to, which it leaves for the window
+    const playerOf = () => (pip ? pip.player : video && video.closest('.html5-video-player'));
+
+    function togglePip() {
+        if (pip)
+            pip.window.close(); // its pagehide brings the video back
+        else
+            openPip();
+    }
+
+    async function openPip() {
+        if (!PIP || !video || pip || pipOpening)
+            return;
+        pipOpening = true;
+        try {
+            // About the area of 480x270 to begin with; browsers go on with
+            // the size it was last given
+            const ratio = video.videoWidth / video.videoHeight || 16 / 9;
+            const width = Math.round(Math.sqrt(480 * 270 * ratio));
+            // Chromium closes its own window for this one, but unless it is
+            // closed first the page goes on seeing the video as in it
+            if (document.pictureInPictureElement)
+                await document.exitPictureInPicture().catch(() => {});
+            const w = await PIP.requestWindow({ width, height: Math.round(width / ratio) });
+            if (!video) {
+                w.close();
+                return;
+            }
+            movePip(w);
+        } catch (e) {
+            showNotice('YouTube Deband: can\'t open picture-in-picture: ' + e.message);
+        } finally {
+            pipOpening = false;
+        }
+    }
+
+    // The browser's own picture-in-picture opened with the video
+    let pipHinted = false;
+    function takeOverPip() {
+        if (!PIP || !settings.pip || !settings.enabled || pip || pipOpening)
+            return;
+        if (navigator.userActivation && navigator.userActivation.isActive)
+            return openPip();
+        // Opened from the browser's toolbar, say, so it can't be replaced
+        if (!pipHinted)
+            addMessage(`This picture-in-picture isn't debanded. The PiP button in the player or ${formatCombo(settings.hotkeyPip)} opens one that is.`, 8000,
+                       { bottom: '80px', left: '24px', maxWidth: '360px', background: 'rgba(28, 28, 28, 0.95)' });
+        pipHinted = true;
+    }
+
+    // Moves the video to the picture-in-picture window w, until that closes
+    function movePip(w) {
+        const v = video, doc = w.document, player = playerOf();
+        const stop = new AbortController(), { signal } = stop;
+        // Marks the video's place, and says there where it went
+        const home = document.createComment('yt-deband-pip');
+        v.before(home);
+        const note = el('div', {
+            textContent: 'Playing in picture-in-picture',
+            style: {
+                position: 'absolute', inset: '0', display: 'grid', placeItems: 'center', pointerEvents: 'none',
+                background: '#000', color: '#aaa', font: '16px system-ui, sans-serif',
+            },
+        });
+        (player || home.parentNode).prepend(note);
+
+        const bar = pipControls(v, player, signal);
+        const captions = el('div', { className: 'captions' });
+        doc.title = document.title;
+        doc.head.append(el('style', { textContent: PIP_CSS }));
+        doc.body.append(v, captions, bar);
+        pip = { window: w, video: v, player, home, note, stop };
+
+        // YouTube goes on writing the captions on the page, in an element it
+        // may add only once there are some
+        let written = null;
+        const copy = () => {
+            const lines = written ? [...written.querySelectorAll('.caption-visual-line')].map((line) => line.textContent).filter((t) => t.trim()) : [];
+            captions.replaceChildren(...(lines.length ? [el('span', { textContent: lines.join('\n') })] : []));
+        };
+        const observer = new MutationObserver(copy);
+        const findCaptions = () => {
+            const found = player && player.querySelector('#ytp-caption-window-container, .ytp-caption-window-container');
+            if (found === written)
+                return;
+            observer.disconnect();
+            written = found;
+            if (written)
+                observer.observe(written, { childList: true, subtree: true, characterData: true });
+            copy();
+        };
+        findCaptions();
+        v.addEventListener('timeupdate', findCaptions, { signal });
+        signal.addEventListener('abort', () => observer.disconnect());
+
+        watchDocument(doc);
+        w.addEventListener('keydown', (e) => {
+            if (!onHotkey(e))
+                bar.onKey(e);
+        }, true);
+        w.addEventListener('resize', () => {
+            syncBox();
+            requestRender();
+        });
+        w.addEventListener('pagehide', returnPip, { once: true });
+        attach(v);
+        refreshPanel();
+    }
+
+    // Puts the video back in its place in the player
+    function returnPip() {
+        if (!pip)
+            return;
+        const { video: v, home, note, stop } = pip;
+        pip = null;
+        stop.abort();
+        note.remove();
+        // Unless YouTube has put it, or another one, there itself
+        if (v.ownerDocument !== document && home.parentNode && !home.parentNode.querySelector('video'))
+            home.before(v);
+        home.remove();
+        if (v.ownerDocument === document)
+            attach(v);
+        else
+            detach();
+        refreshPanel();
+    }
+
+    // Play, seek and the time, along the bottom of the window. Everything
+    // goes through the <video>, whose player follows it.
+    function pipControls(v, player, signal) {
+        const PLAY = 'M8 5v14l11-7z', PAUSE = 'M6 5h4v14H6zM14 5h4v14h-4z';
+        const play = el('button', { type: 'button', onclick: () => toggle() });
+        const seek = el('input', { type: 'range', min: 0, step: 'any', 'aria-label': 'Seek', oninput: () => { v.currentTime = +seek.value; } });
+        const time = el('span');
+        const bar = el('div', { className: 'bar' }, play, seek, time);
+        const toggle = () => (v.paused ? v.play().catch(() => {}) : v.pause());
+        // Ads play as they do on the page, and live video has no end
+        const seekable = () => isFinite(v.duration) && !(player && player.classList.contains('ad-showing'));
+        const clock = (t) => {
+            const [h, m, s] = [t / 3600, t / 60 % 60, t % 60].map(Math.floor);
+            return (h ? `${h}:${String(m).padStart(2, '0')}` : m) + ':' + String(s).padStart(2, '0');
+        };
+        const refresh = () => {
+            const does = v.paused ? 'Play' : 'Pause';
+            if (play.title !== does) {
+                play.title = does;
+                play.setAttribute('aria-label', does);
+                play.replaceChildren(svg(v.paused ? PLAY : PAUSE));
+            }
+            if (bar.parentNode)
+                bar.parentNode.classList.toggle('paused', v.paused);
+            seek.hidden = !seekable();
+            time.hidden = !isFinite(v.duration);
+            if (!time.hidden) {
+                seek.max = v.duration;
+                seek.value = v.currentTime;
+                time.textContent = `${clock(v.currentTime)} / ${clock(v.duration)}`;
+            }
+        };
+        for (const ev of ['play', 'pause', 'timeupdate', 'durationchange', 'seeking', 'loadedmetadata'])
+            v.addEventListener(ev, refresh, { signal });
+        queueMicrotask(refresh); // once it is in the window
+        // YouTube's keys for the same
+        bar.onKey = (e) => {
+            if (e.ctrlKey || e.altKey || e.metaKey)
+                return;
+            const step = { ArrowLeft: -5, ArrowRight: 5, j: -10, l: 10 }[e.key];
+            if (e.key === 'k' || (e.key === ' ' && e.target !== play))
+                toggle();
+            else if (step && seekable())
+                v.currentTime = Math.min(Math.max(v.currentTime + step, 0), v.duration);
+            else
+                return;
+            e.preventDefault();
+        };
+        return bar;
     }
 
     // ------------------------------------------------------------------
@@ -2764,7 +3258,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // That has to happen in the page's own JavaScript world, which this
     // script doesn't run in (@inject-into content), so pageCodecs runs there
     // from a <script> element. The two halves talk over the DOM, which both
-    // see: pageCodecs reads the settings from storage, puts what a <video>
+    // see: pageCodecs starts with the preferences below and gets them again in
+    // a yt-deband-preferences event when they change, puts what a <video>
     // plays in its data-yt-deband-codec attribute with a yt-deband-codec
     // event, and reloads a video in place on a yt-deband-reload event.
     //
@@ -2802,7 +3297,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
     // Steers YouTube's codec choice, sets the preferred quality and reports
     // what each player plays. Runs in the page's world (see runInPage).
-    function pageCodecs(settingsKey, switchKey, qualities) {
+    function pageCodecs(preferences, qualities) {
         const MS = window.MediaSource;
         if (!MS || window.ytDebandCodecs)
             return;
@@ -2821,13 +3316,9 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         };
         const playable = {};
         const plays = (f) => (f in playable ? playable[f] : (playable[f] = MS.isTypeSupported(SAMPLE[f])));
-        const stored = (storage, key) => {
-            try {
-                return JSON.parse(storage.getItem(key)) || {};
-            } catch (e) {
-                return {};
-            }
-        };
+        document.addEventListener('yt-deband-preferences', (e) => {
+            preferences = JSON.parse(e.detail);
+        });
         // The codecs a player response offers its video in
         const codecsIn = (response) => {
             const formats = (response && response.streamingData && response.streamingData.adaptiveFormats) || [];
@@ -2863,8 +3354,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 }
                 if (!id || !codecs.length)
                     return false;
-                const s = stored(sessionStorage, switchKey);
-                const codec = s.video === id ? s.codec : stored(localStorage, settingsKey).codec;
+                const s = preferences.switched;
+                const codec = s && s.video === id ? s.codec : preferences.codec;
                 const steered = codecs.includes(codec) && plays(codec);
                 seen.set(id, { codecs, steered });
                 if (steered) {
@@ -2921,6 +3412,19 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         // What a MediaSource's video plays, on the <video> it is attached to
         // (by object URL; Safari can also attach it as srcObject)
         const urls = new WeakMap();
+        // The player of a <video>, which it has left while it is in the
+        // script's picture-in-picture window
+        const players = new WeakMap();
+        const playerOf = (v) => {
+            const player = v.closest && v.closest('.html5-video-player');
+            if (player)
+                players.set(v, player);
+            return player || players.get(v);
+        };
+        const videos = () => {
+            const w = window.documentPictureInPicture && documentPictureInPicture.window;
+            return [document, ...(w ? [w.document] : [])].flatMap((d) => [...d.querySelectorAll('video')]);
+        };
         const createObjectURL = URL.createObjectURL;
         URL.createObjectURL = function (obj) {
             const url = createObjectURL.apply(this, arguments);
@@ -2932,8 +3436,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             try {
                 const f = family(type);
                 const url = source && urls.get(source);
-                const v = f && [...document.querySelectorAll('video')].find((e) => e.srcObject === source || (url && e.src === url));
-                const player = v && v.closest('.html5-video-player');
+                const v = f && videos().find((e) => e.srcObject === source || (url && e.src === url));
+                const player = v && playerOf(v);
                 if (!player || !player.getVideoData)
                     return;
                 const id = player.getVideoData().video_id;
@@ -2985,8 +3489,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
         // Loads a player's video again where it was, so the player picks its
         // codec anew; a paused video stays paused
-        document.addEventListener('yt-deband-reload', (e) => {
-            const player = e.target.closest && e.target.closest('.html5-video-player');
+        const reload = (e) => {
+            const player = playerOf(e.target);
             if (!player || !player.loadVideoById || player.classList.contains('ad-showing'))
                 return;
             const data = player.getVideoData();
@@ -3007,37 +3511,69 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                         player.pauseVideo();
                 }, { once: true });
             }
-        });
+        };
 
         // The preferred quality, once per video so a pick in YouTube's menu
         // holds. Auto leaves the player alone, and so do ads and the previews
         // that play over thumbnails.
-        document.addEventListener('playing', (e) => {
+        const playing = (e) => {
             try {
-                const player = e.target.closest('.html5-video-player');
+                const player = playerOf(e.target);
                 if (!player || !player.setPlaybackQualityRange || player.id === 'inline-preview-player' || player.classList.contains('ad-showing'))
                     return;
                 const set = qualitySet.get(player);
-                const wanted = stored(localStorage, settingsKey).quality;
-                if (wanted && wanted !== 'auto' && !(set && set.video === player.getVideoData().video_id))
+                const wanted = preferences.quality;
+                if (wanted !== 'auto' && !(set && set.video === player.getVideoData().video_id))
                     setQuality(player, wanted);
             } catch (err) { /* plays as YouTube picks */ }
-        }, true);
+        };
         // A new preference applies to the video at once, or after its ad
-        document.addEventListener('yt-deband-quality', (e) => {
+        const quality = (e) => {
             try {
-                const player = e.target.closest('.html5-video-player');
+                const player = playerOf(e.target);
                 if (!player || !player.setPlaybackQualityRange)
                     return;
                 qualitySet.delete(player);
                 if (!player.classList.contains('ad-showing'))
-                    setQuality(player, stored(localStorage, settingsKey).quality || 'auto');
+                    setQuality(player, preferences.quality);
             } catch (err) { /* plays as YouTube picks */ }
-        });
+        };
+        const listen = (doc) => {
+            doc.addEventListener('yt-deband-reload', reload);
+            doc.addEventListener('playing', playing, true);
+            doc.addEventListener('yt-deband-quality', quality);
+        };
+        listen(document);
+        // Also in the picture-in-picture window, before the video gets there
+        if (window.documentPictureInPicture)
+            documentPictureInPicture.addEventListener('enter', (e) => listen(e.window.document));
+    }
+
+    // The codec switched to for one video, as { video, codec }. In
+    // sessionStorage it outlives a reload of the page.
+    let switched = null;
+    try {
+        switched = JSON.parse(sessionStorage.getItem(SWITCH_KEY));
+    } catch (e) { /* storage blocked */ }
+    function switchTo(to) {
+        switched = to;
+        try {
+            if (to)
+                sessionStorage.setItem(SWITCH_KEY, JSON.stringify(to));
+            else
+                sessionStorage.removeItem(SWITCH_KEY);
+        } catch (e) { /* storage blocked */ }
+        tellPage();
+    }
+
+    const preferences = () => ({ codec: settings.codec, quality: settings.quality, switched });
+    // As JSON, since objects don't pass between the two worlds everywhere
+    function tellPage() {
+        document.dispatchEvent(new CustomEvent('yt-deband-preferences', { detail: JSON.stringify(preferences()) }));
     }
 
     try {
-        runInPage(pageCodecs, STORAGE_KEY, SWITCH_KEY, QUALITIES.map(([q]) => q));
+        runInPage(pageCodecs, preferences(), QUALITIES.map(([q]) => q));
     } catch (e) {
         console.error('[yt-deband] codec and quality switching unavailable:', e);
     }
@@ -3065,9 +3601,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         const info = codecInfo();
         if (!info || info.family === codec)
             return;
-        try {
-            sessionStorage.setItem(SWITCH_KEY, JSON.stringify({ video: info.video, codec }));
-        } catch (e) { /* storage blocked */ }
+        switchTo({ video: info.video, codec });
         codecSwitching = codec;
         video.dispatchEvent(new Event('yt-deband-reload', { bubbles: true }));
         refreshPanel();
@@ -3077,9 +3611,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // it reloads in that codec if it comes in it, or, if not (or Auto) and
     // it was steered, in what YouTube picks
     function codecPreferenceChanged() {
-        try {
-            sessionStorage.removeItem(SWITCH_KEY);
-        } catch (e) { /* storage blocked */ }
+        switchTo(null);
         const info = codecInfo();
         if (!info)
             return;
@@ -3091,18 +3623,24 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         }
     }
 
-    document.addEventListener('yt-deband-codec', (e) => {
-        if (e.target !== video)
-            return;
-        codecSwitching = null;
-        refreshPanel();
-    }, true);
-
-    // The player changes the <video>'s size when it changes quality
-    document.addEventListener('resize', (e) => {
-        if (e.target === video)
+    // What the video says of itself, in the document it is in
+    function watchDocument(doc) {
+        doc.addEventListener('yt-deband-codec', (e) => {
+            if (e.target !== video)
+                return;
+            codecSwitching = null;
             refreshPanel();
-    }, true);
+        }, true);
+        // The player changes the <video>'s size when it changes quality
+        doc.addEventListener('resize', (e) => {
+            if (e.target === video)
+                refreshPanel();
+        }, true);
+        // A video starting to load or play needn't wait for followVideo's timer
+        for (const ev of ['loadedmetadata', 'playing'])
+            doc.addEventListener(ev, followVideo, true);
+    }
+    watchDocument(document);
 
     // The player's <video>. YouTube keeps the players of pages gone from in
     // the document, hidden, such as a watch page's behind Shorts, so it is
@@ -3131,7 +3669,10 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
 
     // YouTube is a single page app and may swap the <video> element
     function followVideo() {
-        const v = findVideo();
+        // YouTube has put the video, or another one, back in the player
+        if (pip && (pip.video.ownerDocument === document || (pip.home.parentNode && pip.home.parentNode.querySelector('video'))))
+            pip.window.close();
+        const v = pip ? pip.video : findVideo();
         if (v !== video) {
             if (v)
                 attach(v);
@@ -3149,9 +3690,6 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         ensurePlayerButton();
         followVideo();
     }, 1000);
-    // A video starting to load or play needn't wait for that
-    for (const ev of ['loadedmetadata', 'playing'])
-        document.addEventListener(ev, followVideo, true);
 
     // ------------------------------------------------------------------
     // Ambient mode
@@ -3329,27 +3867,7 @@ void main() {
             if (!gl)
                 throw new Error('WebGL is not available');
             this.gl = gl;
-            const compile = (type, source) => {
-                const sh = gl.createShader(type);
-                gl.shaderSource(sh, source);
-                gl.compileShader(sh);
-                if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS))
-                    throw new Error('Ambient shader compile failed: ' + gl.getShaderInfoLog(sh));
-                return sh;
-            };
-            const prog = gl.createProgram();
-            gl.attachShader(prog, compile(gl.VERTEX_SHADER, AMBIENT_VS));
-            gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, AMBIENT_FS));
-            gl.bindAttribLocation(prog, 0, 'a_pos');
-            gl.linkProgram(prog);
-            if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
-                throw new Error('Ambient program link failed: ' + gl.getProgramInfoLog(prog));
-            gl.useProgram(prog);
-            this.loc = {};
-            for (const name of ['u_back', 'u_front', 'u_size', 'u_out', 'u_opBack', 'u_opFront'])
-                this.loc[name] = gl.getUniformLocation(prog, name);
-            gl.uniform1i(this.loc.u_back, 0);
-            gl.uniform1i(this.loc.u_front, 1);
+            this.program = startProgram(gl, AMBIENT_VS, AMBIENT_FS);
             this.textures = [0, 1].map((unit) => {
                 const tex = gl.createTexture();
                 gl.activeTexture(gl.TEXTURE0 + unit);
@@ -3441,7 +3959,11 @@ void main() {
             const ready = settings.enabled && settings.ambient && this.inner.isConnected &&
                           this.back.width > 0 && this.back.height > 0 &&
                           this.front.width === this.back.width && this.front.height === this.back.height;
-            if (!ready || (!this.placed && !this.place()))
+            // YouTube's pair stays while the shader compiles
+            const waiting = ready && !programDone(this.gl, this.program);
+            if (waiting)
+                this.request(false);
+            if (!ready || waiting || (!this.placed && !this.place()))
                 return this.show(false);
             const gl = this.gl;
             const opacity = (e) => parseFloat(getComputedStyle(e).opacity);
@@ -3465,6 +3987,13 @@ void main() {
             this.opBack = opBack;
             if (same)
                 return;
+            let loc;
+            try {
+                ({ loc } = finishProgram(gl, this.program));
+            } catch (e) {
+                console.info('[yt-deband] Ambient mode left as YouTube draws it:', e.message);
+                return this.destroy();
+            }
             try {
                 [this.back, this.front].forEach((source, unit) => {
                     gl.activeTexture(gl.TEXTURE0 + unit);
@@ -3477,10 +4006,13 @@ void main() {
                 return this.destroy();
             }
             gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-            gl.uniform2f(this.loc.u_size, this.back.width, this.back.height);
-            gl.uniform2f(this.loc.u_out, this.canvas.width, this.canvas.height);
-            gl.uniform1f(this.loc.u_opBack, opBack);
-            gl.uniform1f(this.loc.u_opFront, opFront);
+            gl.useProgram(this.program.prog);
+            gl.uniform1i(loc.u_back, 0);
+            gl.uniform1i(loc.u_front, 1);
+            gl.uniform2f(loc.u_size, this.back.width, this.back.height);
+            gl.uniform2f(loc.u_out, this.canvas.width, this.canvas.height);
+            gl.uniform1f(loc.u_opBack, opBack);
+            gl.uniform1f(loc.u_opFront, opFront);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
             this.show(true);
         }
@@ -3585,16 +4117,31 @@ void main() {
         return e;
     }
 
+    // An icon from one path, 24 units each way
+    function svg(d) {
+        const NS = 'http://www.w3.org/2000/svg';
+        const s = document.createElementNS(NS, 'svg');
+        s.setAttribute('viewBox', '0 0 24 24');
+        const path = document.createElementNS(NS, 'path');
+        path.setAttribute('d', d);
+        s.append(path);
+        return s;
+    }
+
     function applySetting(key, value) {
         applySettings({ [key]: value });
     }
 
     function applySettings(values) {
+        const { codec, quality } = settings;
         Object.assign(settings, values);
         saveSettings();
-        if ('codec' in values)
+        tellPage();
+        // Only if they are new: resetting or importing the same ones leaves
+        // a pick made for this video alone
+        if (settings.codec !== codec)
             codecPreferenceChanged();
-        if ('quality' in values && video)
+        if (settings.quality !== quality && video)
             video.dispatchEvent(new Event('yt-deband-quality', { bubbles: true }));
         settingsChanged((key) => key in values);
     }
@@ -3892,8 +4439,10 @@ void main() {
         enabled: 'Debanding', algo: 'Mode', iterations: 'Iterations', threshold: 'Threshold', range: 'Range', grain: 'Grain',
         preset: 'Preset', chroma: 'Chroma upscaling', matrix: 'YCbCr matrix', snap: 'Snap luma', dither: 'Dither',
         backend: 'Renderer', codec: 'Preferred codec', quality: 'Preferred quality', ambient: 'Smooth Ambient mode',
-        hotkeyToggle: 'Toggle shortcut', hotkeyPanel: 'Panel shortcut', split: 'Split compare',
+        hotkeyToggle: 'Toggle shortcut', hotkeyPanel: 'Panel shortcut', hotkeyPip: 'Picture-in-picture shortcut',
+        pip: 'Replace the browser\'s picture-in-picture', split: 'Split compare',
     };
+    const HOTKEYS = ['hotkeyToggle', 'hotkeyPanel', 'hotkeyPip'];
 
     // Every setting and the user's presets as text, which readExport() reads
     // back. The revision is for migrating it, should the settings change.
@@ -3948,10 +4497,10 @@ void main() {
                 changes[key] = value;
         }
         const after = Object.assign({}, settings, changes);
-        if (after.hotkeyToggle === after.hotkeyPanel) {
-            left.push('the shortcuts, which would be the same');
-            delete changes.hotkeyToggle;
-            delete changes.hotkeyPanel;
+        if (new Set(HOTKEYS.map((k) => after[k])).size < HOTKEYS.length && HOTKEYS.some((k) => k in changes)) {
+            left.push('the shortcuts, two of which would be the same');
+            for (const k of HOTKEYS)
+                delete changes[k];
         }
         options.found = Object.keys(changes).filter((k) => k !== 'preset').map((k) => `${EXPORTED[k]}: ` + (
             k in CHOICES ? CHOICES[k].find(([v]) => v === changes[k])[1]
@@ -3984,7 +4533,7 @@ void main() {
     --hover: rgba(255, 255, 255, 0.14); --text: #f1f1f1; --muted: #aaa; --accent: #3ea6ff;
     --ok: #2ba640; --warn: #f2a33a; --error: #ff6b63;
     display: flex; flex-direction: column; width: 340px; max-width: calc(100vw - 32px); max-height: calc(100vh - 88px);
-    overflow: hidden; background: rgb(28, 28, 28); color: var(--text);
+    overflow: hidden; overscroll-behavior: contain; background: rgb(28, 28, 28); color: var(--text);
     border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
     font: 13px/1.4 Roboto, Arial, system-ui, sans-serif;
 }
@@ -4015,7 +4564,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .tab:hover { color: var(--text); }
 .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
 
-.body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 14px; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.2) transparent; }
+.body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 14px; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.2) transparent; }
 .group { padding: 12px 0; border-bottom: 1px solid var(--line); }
 .group:last-child { border-bottom: 0; }
 .label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; font-weight: 500; }
@@ -4143,15 +4692,6 @@ a:hover { text-decoration: underline; }
         .map((p) => (p.length === 1 ? p.toUpperCase() : p)).join(' + ');
 
     function buildPanel() {
-        const svg = (d) => {
-            const NS = 'http://www.w3.org/2000/svg';
-            const s = document.createElementNS(NS, 'svg');
-            s.setAttribute('viewBox', '0 0 24 24');
-            const path = document.createElementNS(NS, 'path');
-            path.setAttribute('d', d);
-            s.append(path);
-            return s;
-        };
         const iconButton = (d, title, onclick) => el('button', { type: 'button', className: 'icon', title, 'aria-label': title, onclick }, svg(d));
         const button = (text, onclick, kind) => el('button', {
             type: 'button', className: kind ? 'btn ' + kind : 'btn', textContent: text, onclick,
@@ -4244,8 +4784,8 @@ a:hover { text-decoration: underline; }
                     if (!combo)
                         return;
                     e.target.blur();
-                    if (combo === settings[key === 'hotkeyToggle' ? 'hotkeyPanel' : 'hotkeyToggle'])
-                        return say(`${formatCombo(combo)} is already the other shortcut; pick another`);
+                    if (HOTKEYS.some((k) => k !== key && settings[k] === combo))
+                        return say(`${formatCombo(combo)} is already another shortcut here; pick another`);
                     applySetting(key, combo);
                 },
             });
@@ -4534,7 +5074,8 @@ a:hover { text-decoration: underline; }
             const name = (c) => (CODECS.find(([v]) => v === c) || [, c])[1];
             root.refresh = (preferred) => {
                 const info = codecInfo();
-                const ad = !!(video && video.closest('.ad-showing'));
+                const player = playerOf();
+                const ad = !!(player && player.classList.contains('ad-showing'));
                 CODECS.forEach(([c, text], i) => {
                     const why = !info ? '' : ad ? 'Wait for the ad to end'
                         : !info.playable.includes(c) ? `This browser can't play ${text}`
@@ -4605,6 +5146,8 @@ a:hover { text-decoration: underline; }
             backend: choice('backend', 'Renderer'),
             hotkeyToggle: hotkey('hotkeyToggle'),
             hotkeyPanel: hotkey('hotkeyPanel'),
+            hotkeyPip: hotkey('hotkeyPip'),
+            pip: toggle('pip'),
             importBox: importBox(), // no setting of its own; refreshed as settings and presets change
         };
 
@@ -4650,6 +5193,7 @@ a:hover { text-decoration: underline; }
 
         // What the renderer is doing
         const now = el('div', { className: 'now' });
+        const pipButton = button('', togglePip);
 
         const pages = {
             deband: el('div', { role: 'tabpanel', 'aria-label': 'Deband' },
@@ -4669,12 +5213,16 @@ a:hover { text-decoration: underline; }
                     line('Snap luma', 'Round recovered luma to the 8-bit code grid, undoing the browser\'s RGB rounding.', inputs.snap, true),
                     line('Dither', 'Dither the output down to 8 bits, as mpv does.', inputs.dither)),
                 group('Ambient mode', false,
-                    line('Smooth Ambient mode', 'Redraw the glow YouTube\'s Ambient mode puts around the player smoothly and dithered, without its banding. Follows the on/off switch.', inputs.ambient))),
+                    line('Smooth Ambient mode', 'Redraw the glow YouTube\'s Ambient mode puts around the player smoothly and dithered, without its banding. Follows the on/off switch.', inputs.ambient)),
+                ...(PIP ? [group('Picture-in-picture', false,
+                    el('div', { className: 'row end', style: { margin: '0 0 12px', justifyContent: 'flex-start' } }, pipButton),
+                    line('Replace the browser\'s own', 'Open the debanded window when the browser\'s picture-in-picture opens, where the browser allows it. Firefox\'s own button can\'t be replaced.', inputs.pip))] : [])),
             advanced: el('div', { role: 'tabpanel', 'aria-label': 'Advanced' },
                 group('Renderer', false, inputs.backend, now),
                 group('Shortcuts', false,
                     line('Toggle debanding', 'Turns debanding on and off', inputs.hotkeyToggle),
                     line('Open this panel', 'Shows and hides these settings', inputs.hotkeyPanel),
+                    ...(PIP ? [line('Picture-in-picture', 'Opens and closes the debanded window', inputs.hotkeyPip)] : []),
                     el('div', { className: 'desc', textContent: 'Click a shortcut, then press the new keys; Esc cancels.' })),
                 group('Export', false,
                     line('All settings', 'With your presets, to keep or for another browser', el('span', { className: 'row' },
@@ -4759,13 +5307,14 @@ a:hover { text-decoration: underline; }
         });
         root.attachShadow({ mode: 'open' }).append(el('style', { textContent: PANEL_CSS }), box);
         document.body.append(root);
-        return { root, box, inputs, advice, behind, showStatus };
+        return { root, box, inputs, advice, behind, pipButton, showStatus };
     }
 
     function refreshPanel() {
         refreshPlayerButton();
         if (!panel)
             return;
+        panel.pipButton.textContent = pip ? 'Close debanded window' : 'Open debanded window';
         for (const [key, input] of Object.entries(panel.inputs))
             input.refresh(settings[key]);
         panel.advice.refresh();
@@ -4801,7 +5350,7 @@ a:hover { text-decoration: underline; }
     // top right corner
     function loadPanelPos() {
         try {
-            const p = JSON.parse(localStorage.getItem(PANEL_POS_KEY) || 'null');
+            const p = JSON.parse(savedJson[PANEL_POS_KEY] || 'null');
             return p && isFinite(p.left) && isFinite(p.top) ? p : null;
         } catch (e) {
             return null;
@@ -4809,12 +5358,7 @@ a:hover { text-decoration: underline; }
     }
 
     function savePanelPos(p) {
-        try {
-            if (p)
-                localStorage.setItem(PANEL_POS_KEY, JSON.stringify(p));
-            else
-                localStorage.removeItem(PANEL_POS_KEY);
-        } catch (e) { /* storage blocked, the position lasts until reload */ }
+        store(PANEL_POS_KEY, p && JSON.stringify(p));
     }
 
     // Moves the panel to (left, top), kept wholly inside the window so it
@@ -4893,39 +5437,66 @@ a:hover { text-decoration: underline; }
     // meant for the text field it is typed in.
     function latinLetter(e) {
         const code = /^Key([A-Z])$/.exec(e.code || '');
-        if (!code || /\p{Script=Latin}/u.test(e.key) && e.key !== 'Dead' || (!isLetter(e.key) && isEditable(e.target)))
+        if (!code || /\p{Script=Latin}/u.test(e.key) && e.key !== 'Dead' || (!isLetter(e.key) && isEditable(targetOf(e))))
             return null;
         return code[1].toLowerCase();
     }
 
+    // Whether typing goes into target; a slider only takes a few keys
     function isEditable(target) {
-        return !!target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || ''));
+        return !!target && (target.isContentEditable || (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || '') && target.type !== 'range'));
     }
+
+    // What an event happened on, also inside the panel's shadow root, which
+    // e.target gives as the panel
+    const targetOf = (e) => e.composedPath()[0] || e.target;
+    const inPanel = (target) => !!panel && panel.root.shadowRoot.contains(target);
 
     // Registered at document-start so it runs before YouTube's own key
     // handlers, which can stop the event from reaching later listeners.
     window.addEventListener('keydown', (e) => {
-        // The panel's hotkey fields record keys themselves
-        if (panel && e.target && panel.root.contains(e.target))
+        if (onHotkey(e) || e.key !== 'Escape' || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.isComposing)
             return;
+        // Esc closes the panel from the page too, where the focus stays when
+        // a hotkey opens it. The panel's own controls and the page's text
+        // fields come first.
+        const target = targetOf(e);
+        if (!panel || panel.root.style.display === 'none' || inPanel(target) || isEditable(target))
+            return;
+        togglePanel(false);
+        e.preventDefault();
+        e.stopPropagation();
+    }, true);
+
+    // Does what a hotkey is for; returns whether it was one
+    function onHotkey(e) {
+        const target = targetOf(e), modified = e.ctrlKey || e.altKey || e.metaKey;
+        // The panel's hotkey fields record keys themselves, and its other
+        // controls are worked with these
+        if (inPanel(target) && (target.classList.contains('key') ||
+                                (!modified && /^(Enter|Tab|Escape| |Arrow.*|Home|End|Page.*)$/.test(e.key))))
+            return false;
         const combo = comboFromEvent(e);
         if (!combo)
-            return;
+            return false;
         const letter = latinLetter(e);
         const latin = letter && comboFromEvent(e, letter);
         const pressed = (hotkey) => combo === hotkey || latin === hotkey;
         // A hotkey without Ctrl/Alt/Meta must not fire while typing
-        if (!(e.ctrlKey || e.altKey || e.metaKey) && isEditable(e.target))
-            return;
+        if (!modified && isEditable(target))
+            return false;
         if (pressed(settings.hotkeyToggle)) {
             applySetting('enabled', !settings.enabled);
             showToast(`Debanding ${settings.enabled ? 'on' : 'off'}`);
         } else if (pressed(settings.hotkeyPanel)) {
             togglePanel();
+        } else if (PIP && pressed(settings.hotkeyPip)) {
+            togglePip();
         } else {
-            return;
+            return false;
         }
         e.preventDefault();
         e.stopPropagation();
-    }, true);
+        return true;
+    }
 })();

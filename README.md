@@ -19,12 +19,13 @@ The bottom row stretches the contrast 5× so the steps show on any screen. YouTu
 - Optional **CfL** chroma upscaling, ported from the shaders mpv users load
 - Switching the video between YouTube's **AV1**, **VP9** and **H.264** streams,
   and a preferred codec and quality for every video
+- Debanded picture-in-picture, in Chromium browsers and Firefox
 - Renders with WebGL2, WebGL1 or WebGPU, so it also runs in Tor and Mullvad Browser
 - A settings panel in the player and a split-screen comparison view
 
 **Contents:** [Install](#install) · [Usage](#usage) · [Comparison](#comparison) ·
 [Modes](#modes) · [Chroma upscaling](#chroma-upscaling) · [Codecs](#codecs) ·
-[Quality](#quality) · [Renderers](#renderers) · [Compatibility](#compatibility) · [How it works](#how-it-works) ·
+[Quality](#quality) · [Picture-in-picture](#picture-in-picture) · [Renderers](#renderers) · [Compatibility](#compatibility) · [How it works](#how-it-works) ·
 [License](#license)
 
 ## Install
@@ -41,17 +42,18 @@ The bottom row stretches the contrast 5× so the steps show on any screen. YouTu
 |-----------------------------------|--------------------------|
 | **Ctrl+Alt+D**                    | Toggle debanding         |
 | **Ctrl+Alt+B** or the **DB** button in the player's control bar | Open the settings panel |
+| **Ctrl+Alt+P** or the **PiP** button next to it | Open and close [debanded picture-in-picture](#picture-in-picture) |
 
 Toggling shows a short message over the player, since the change can be hard
-to see, and the DB button is dimmed while debanding is off. Both shortcuts can
-be re-recorded on the panel's **Advanced** tab. They also work on Cyrillic,
-Greek and other non-Latin keyboard layouts, by the place of the key.
+to see, and the DB and PiP buttons are dimmed while debanding is off. The
+shortcuts can be re-recorded on the panel's **Advanced** tab. They also work on
+Cyrillic, Greek and other non-Latin keyboard layouts, by the place of the key.
 
 ### Settings panel
 
 <p>
   <img src="docs/panel-deband.png" width="270" align="top" alt="Settings panel, Deband tab: mode, preset, the four parameters and split compare">
-  <img src="docs/panel-picture.png" width="270" align="top" alt="Settings panel, Picture tab: codec, quality, chroma upscaling, YCbCr matrix, luma snapping, dither and Smooth Ambient mode">
+  <img src="docs/panel-picture.png" width="270" align="top" alt="Settings panel, Picture tab: codec, quality, chroma upscaling, YCbCr matrix, luma snapping, dither, Smooth Ambient mode and picture-in-picture">
   <img src="docs/panel-advanced.png" width="270" align="top" alt="Settings panel, Advanced tab: renderer, shortcuts, export, import and reset">
 </p>
 
@@ -60,8 +62,8 @@ The panel has three tabs:
 - **Deband**: the mode, presets, the four parameters and the split-screen
   comparison
 - **Picture**: the video codec, the preferred quality, chroma upscaling, the
-  YCbCr matrix, luma snapping, output dithering and smoothing
-  Ambient mode
+  YCbCr matrix, luma snapping, output dithering, smoothing Ambient mode and
+  picture-in-picture
 - **Advanced**: the renderer, shortcuts, exporting and importing settings and
   mpv options, and resetting
 
@@ -119,8 +121,9 @@ removes the selected one. When the values match no preset, the list shows
 
 **Export** on the Advanced tab gives every setting and your presets as text:
 **Copy** puts it on the clipboard, and **Save file** saves it as
-`youtube-deband-settings.json`. Use it as a backup, since clearing YouTube's
-site data removes the settings, or to move them to another browser.
+`youtube-deband-settings.json`. Use it as a backup, since removing the script
+from your userscript manager can remove the settings with it, or to move them to
+another browser.
 
 To bring them back, paste the text into **Import** under it, drop the file on it
 or pick it with **Open file**. That lists the settings that differ from yours
@@ -369,6 +372,33 @@ left as YouTube draws it. The redraw only runs when YouTube changes the
 thumbnail (every few seconds while playing) and during its crossfade, and a
 large glow is rendered at up to 4 megapixels and scaled up by the browser.
 
+## Picture-in-picture
+
+The browser's own picture-in-picture shows the video without debanding. The
+**PiP** button in the player's control bar, Ctrl+Alt+P or **Open debanded
+window** on the Picture tab open a window that is debanded, in whichever mode you
+use. It stays on top of other windows, keeps playing while the YouTube tab is in
+the background, and goes on with the next video.
+
+Moving the mouse over it shows play and pause, a seek bar and the time. Space or
+K pauses, ← and → skip 5 seconds, J and L 10, and the script's shortcuts work in
+it too. YouTube's captions are shown in it as plain text. Closing it, or pressing
+Ctrl+Alt+P again, puts the video back in the page.
+
+What happens with the browser's own picture-in-picture depends on the browser:
+
+| Browser                    | Its own picture-in-picture                             |
+|----------------------------|--------------------------------------------------------|
+| Chrome, Edge, Brave, Opera | Replaced by the debanded window if it opens within a few seconds of a click in the page, such as from the video's right-click menu. Otherwise, from the browser's toolbar say, it stays, with a hint about the PiP button. |
+| Firefox, Tor / Mullvad Browser | Stays as it is. Firefox doesn't tell pages that its button was used, so use the PiP button instead. |
+
+**Replace the browser's own** on the Picture tab turns the replacing off.
+
+The window needs a browser with Document Picture-in-Picture; without it there is
+no PiP button. It was tested in Edge 159, Firefox 162 and Mullvad Browser 153.
+Shorts have no PiP button, but the shortcut and the panel work there. Browsers
+don't allow the window from inside another page, so embeds don't have it.
+
 ## Renderers
 
 **Renderer** on the Advanced tab picks the graphics API. **Auto** (the
@@ -392,13 +422,15 @@ default) uses WebGL2, or WebGL1 where the browser has no WebGL2.
   finished it, though that isn't confirmed.
 - [Fastest](#fastest) always uses WebGL, also with WebGPU picked, which took
   more GPU time for the same overlay.
+- Each video frame is debanded once. In Firefox it is done twice, on two display
+  frames in a row, because Firefox doesn't tell exactly when the picture changes.
 - If the browser takes the GPU away (a driver reset, say), the renderer is set
   up again. If WebGPU fails while rendering, the panel says so, and picking
   Auto goes back to WebGL.
 
 Nothing is drawn while debanding is off, while the player is scrolled out of
 view, or while the video plays in the browser's own picture-in-picture window
-(which shows it without debanding). Half a minute after debanding is turned
+(which shows it without debanding, unlike [the script's](#picture-in-picture)). Half a minute after debanding is turned
 off, its GPU memory is freed too.
 
 ## Compatibility
@@ -408,9 +440,9 @@ off, its GPU memory is freed too.
 | Browser                         | Status                                                          |
 |---------------------------------|-----------------------------------------------------------------|
 | Chrome, Edge, Brave, Opera      | Full support                                                    |
-| Firefox                         | Full support; before 132 it renders per display frame instead of per video frame |
+| Firefox                         | Full support                                                    |
 | Safari 15.4+                    | Should work, less tested                                        |
-| Tor / Mullvad Browser           | WebGL1 fallback; fingerprinting protection limits video to 1080p |
+| Tor / Mullvad Browser           | WebGL1 fallback; fingerprinting protection limits video to 1080p and has it render per display frame instead of per video frame |
 | WebGL disabled (NoScript, safest security level) | Not supported; the video plays normally        |
 
 WebGPU, if you pick it, needs Chrome or Edge 113+, Safari 26+ or Firefox 141+
@@ -419,10 +451,14 @@ on Windows, and has only been tested in Chromium.
 ### Userscript managers
 
 Violentmonkey (recommended), Tampermonkey, Greasemonkey, FireMonkey and
-Userscripts for Safari. The script uses no `GM_*` APIs. Settings and your
-presets are kept in youtube.com's `localStorage`, so clearing YouTube's site
-data resets them; [export them](#exporting-and-importing-settings) first to keep
-them.
+Userscripts for Safari. Since 1.21.0 the settings have been tested in
+Violentmonkey, in Edge, Firefox and Mullvad Browser.
+
+The manager keeps your settings and presets, one copy for YouTube and for
+embeds on every site. Clearing YouTube's site data, or a browser that does so
+when it closes, doesn't touch them. Up to 1.20.0 they were in youtube.com's
+`localStorage`; the first www.youtube.com page you open after updating moves
+them over.
 
 ### Pages
 
@@ -430,8 +466,8 @@ Watch pages, theater mode, fullscreen and embeds (including
 youtube-nocookie.com). YouTube Music is excluded. Shorts work, their Ambient
 mode included (tried in Edge). m.youtube.com is untested, and on mobile there
 is no DB button. Live chat is left out, so the shortcuts don't work while it
-has the focus. Codec switching and the
-preferred quality are untested in embeds.
+has the focus. The preferred codec and
+quality apply in embeds too (tried in Edge).
 
 ### Videos it skips
 
@@ -445,6 +481,9 @@ It shows a notice, and the video plays undebanded:
   YouTube sends HDR only to HDR displays, so on an SDR display you get the SDR
   version, which is debanded as usual. Detecting HDR needs WebCodecs
   (`VideoFrame`).
+- 360° and VR video. YouTube draws the part you look at itself, on a canvas over
+  the video. In the [picture-in-picture](#picture-in-picture) window, which shows
+  the whole flat picture, it is debanded.
 - Resolutions above the browser's texture limit.
 
 Some SD videos are encoded as BT.601 rather than BT.709. The script asks the
@@ -458,8 +497,30 @@ Like mpv, the script debands the Y and subsampled CbCr planes separately
 before color conversion. It undoes the browser's YCbCr→RGB conversion,
 rebuilds the planes, debands each one, converts back and draws on a canvas
 laid over the `<video>`. Toggling it swaps that canvas in and out, placed so
-the picture doesn't move. In [Fastest](#fastest) that canvas is transparent and
+the picture doesn't move. For picture-in-picture, the `<video>` and the canvas
+move to a window of the script's own. In [Fastest](#fastest) that canvas is transparent and
 holds only the changes.
+
+A mode's shaders are compiled in the background the first time you use it. Until
+they are ready, the mode before goes on, or the video plays as it is.
+
+## Development
+
+The script is one file without a build step. The tests need Node.js 22.12 or
+later and Chrome or Edge:
+
+```
+npm install
+npm test
+```
+
+They run the script in a headless browser on a stand-in for YouTube's page, with
+nothing going online, and check the picture, the panel, the settings, codecs and
+picture-in-picture. Everything is drawn on the CPU, so no GPU is needed. Set
+`BROWSER_PATH` to use another Chromium browser. GitHub runs them on every push.
+
+`npm run test:live` checks the parts that depend on YouTube on a real watch page.
+Run it when something stops working, as YouTube changes often.
 
 ## License
 
