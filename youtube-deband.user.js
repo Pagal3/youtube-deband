@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.19.0
+// @version      1.20.0
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -66,7 +66,7 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.19.0'; // keep in sync with @version
+    const VERSION = '1.20.0'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
@@ -97,6 +97,8 @@
         range: [1, 64],
         grain: [0, 4096],
     };
+    const inLimits = (key, v) => typeof v === 'number' && v >= LIMITS[key][0] && v <= LIMITS[key][1] &&
+        (key !== 'iterations' || Number.isInteger(v));
     const MATRICES = { '709': [0.2126, 0.0722], '601': [0.299, 0.114] };
 
     // A preset sets the four deband parameters; the mode and the rest stay
@@ -3620,6 +3622,14 @@ void main() {
     const presetValues = (s) => Object.fromEntries(PRESET_KEYS.map((k) => [k, s[k]]));
     const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
 
+    // A list in words whose lines only break between its items
+    const inOneLine = (items) => items.map((s) => s.replace(/ /g, '\u00a0')).join(', ');
+    // The four deband parameters in words, marking the ones nothing set
+    const inWords = (values) => inOneLine(PRESET_KEYS.map((k) => {
+        const v = values[k] ?? DEFAULTS[k];
+        return (k === 'iterations' ? `${v} iteration${v === 1 ? '' : 's'}` : `${k} ${v}`) + (k in values ? '' : ' (default)');
+    }));
+
     // The preset the deband parameters come from: the one picked last while
     // they still match it, otherwise the first that matches, or null
     function activePreset() {
@@ -3736,11 +3746,10 @@ void main() {
                 const skip = (takes) => notes.add(`Skipped ${name}${value === null ? '' : '=' + value}: mpv takes ${takes}.`);
                 const param = /^deband-(iterations|threshold|range|grain)$/.exec(name);
                 if (param) {
-                    const whole = param[1] === 'iterations';
                     const [lo, hi] = LIMITS[param[1]];
                     const v = value ? Number(value) : NaN;
-                    if (!(v >= lo && v <= hi) || (whole && !Number.isInteger(v))) {
-                        skip(`a ${whole ? 'whole ' : ''}number from ${lo} to ${hi}`);
+                    if (!inLimits(param[1], v)) {
+                        skip(`a ${param[1] === 'iterations' ? 'whole ' : ''}number from ${lo} to ${hi}`);
                         continue;
                     }
                     value = v;
@@ -3788,13 +3797,6 @@ void main() {
             }
             return to;
         };
-        // The four values in words, marking the ones nothing set. Lines only
-        // break between them.
-        const inWords = (values) => PRESET_KEYS.map((k) => {
-            const v = values[k] ?? DEFAULTS[k];
-            return (k === 'iterations' ? `${v} iteration${v === 1 ? '' : 's'}` : `${k} ${v}`) + (k in values ? '' : ' (default)');
-        }).map((s) => s.replace(/ /g, '\u00a0')).join(', ');
-
         const base = read(top);
         const changes = {};
         const found = [];
@@ -3836,8 +3838,8 @@ void main() {
         return { changes, found, profiles: presets, more, notes: [...notes] };
     }
 
-    // The settings as mpv.conf lines, which readMpvOptions() reads back: the
-    // ones in effect, then the user's presets as profiles
+    // The debanding settings as mpv.conf lines, which readMpvOptions() reads
+    // back: the ones in effect, then the user's presets as profiles
     function mpvConfig() {
         const values = (p) => PRESET_KEYS.map((k) => `deband-${k}=${p[k]}`);
         // Starting with [default], they aren't taken as part of a profile
@@ -3850,6 +3852,126 @@ void main() {
             lines.push('', `[${p.name.replace(/[[\]]/g, '')}]`, ...values(p));
         return lines.join('\n') + '\n';
     }
+
+    // The settings with a set of options: [value, name, what it does]
+    const CHOICES = {
+        algo: [
+            ['gpu-next', 'gpu-next', 'mpv\'s default: vo=gpu-next debanding (libplacebo).'],
+            ['gpu', 'gpu', 'mpv\'s older vo=gpu debanding shader.'],
+            ['fast', 'Fast', 'For weak GPUs: gpu-next in a single pass, a fraction of the GPU work, nearly the same result.'],
+            ['fastest', 'Fastest', 'For the weakest GPUs: the browser plays the video itself, and only a small overlay of changes is drawn over it. Coarser grain.'],
+        ],
+        chroma: [
+            ['browser', 'Browser', 'The browser\'s own chroma upscaling, usually bilinear: color bleeds a little over sharp edges.'],
+            ['cfl', 'CfL', 'Chroma from Luma prediction: sharper color edges, as with mpv\'s CfL_Prediction.glsl.'],
+            ['cfl-lite', 'CfL Lite', 'CfL_Prediction_Lite.glsl: fewer samples and no smoothing pass. A bit cheaper.'],
+        ],
+        codec: [
+            ['auto', 'Auto', 'YouTube\'s own pick, usually AV1 or VP9.'],
+            ['av1', 'AV1', 'The best picture for the data, but GPUs from before about 2020 leave it to the CPU, which can stutter.'],
+            ['vp9', 'VP9', 'Decoded by the GPU on most systems from 2016 on, and offered up to 4K and beyond.'],
+            ['h264', 'H.264', 'Decoded by the GPU nearly everywhere, but YouTube usually offers it only up to 1080p, and it takes the most data.'],
+        ],
+        quality: [['auto', 'Auto'], ['highest', 'Highest'], ...QUALITIES],
+        matrix: [
+            ['auto', 'Auto', 'The one the browser converts this video with: BT.709 for nearly all of YouTube, BT.601 for some SD videos.'],
+            ['709', 'BT.709', 'The matrix of HD video, and of most video on YouTube.'],
+            ['601', 'BT.601', 'The matrix of some SD videos.'],
+        ],
+        backend: [
+            ['auto', 'Auto', 'WebGL2 where the browser has it, otherwise WebGL1.'],
+            ['webgl2', 'WebGL2', 'Copies each frame, then debands the copy. What Auto uses in most browsers.'],
+            ['webgl1', 'WebGL1', 'For browsers without WebGL2, such as Tor Browser and Mullvad Browser.'],
+            ['webgpu', 'WebGPU', 'Reads frames straight from the decoder. In Brave this could flash a line across the video now and then.'],
+        ],
+    };
+
+    // The settings an export holds, by what an import calls them. Left out are
+    // the messages dismissed (hintsOff), which go by this computer's GPU.
+    const EXPORTED = {
+        enabled: 'Debanding', algo: 'Mode', iterations: 'Iterations', threshold: 'Threshold', range: 'Range', grain: 'Grain',
+        preset: 'Preset', chroma: 'Chroma upscaling', matrix: 'YCbCr matrix', snap: 'Snap luma', dither: 'Dither',
+        backend: 'Renderer', codec: 'Preferred codec', quality: 'Preferred quality', ambient: 'Smooth Ambient mode',
+        hotkeyToggle: 'Toggle shortcut', hotkeyPanel: 'Panel shortcut', split: 'Split compare',
+    };
+
+    // Every setting and the user's presets as text, which readExport() reads
+    // back. The revision is for migrating it, should the settings change.
+    function settingsExport() {
+        const values = Object.fromEntries(Object.keys(EXPORTED).map((k) => [k, settings[k]]));
+        return JSON.stringify({
+            'youtube-deband': VERSION, revision: DEFAULTS.revision, settings: values, presets: customPresets,
+        }, null, 2) + '\n';
+    }
+
+    // Whether the panel could have given a setting this value
+    function takesValue(key, value) {
+        if (key in LIMITS)
+            return inLimits(key, value);
+        if (key in CHOICES)
+            return CHOICES[key].some(([v]) => v === value);
+        if (key.startsWith('hotkey')) // as comboFromEvent() writes them
+            return typeof value === 'string' && /^(Ctrl\+)?(Alt\+)?(Shift\+)?(Meta\+)?(.|[A-Z]\w+)$/u.test(value);
+        return typeof value === typeof DEFAULTS[key];
+    }
+
+    // Reads settingsExport() text without changing anything. It may have been
+    // edited, or come from another version or person, so only values the panel
+    // could have set are taken. Returns what readMpvOptions() does, with the
+    // presets as profiles and only the settings that differ from the current
+    // ones as changes, and
+    //   exported   true
+    //   settings   whether it holds any settings, changed or not
+    function readExport(text) {
+        const options = { exported: true, settings: false, changes: {}, found: [], profiles: [], notes: [] };
+        const { changes } = options;
+        let data;
+        try {
+            data = JSON.parse(text.trim());
+        } catch (e) {
+            options.notes.push('Can\'t read these settings. Part of them may be missing: copy everything from the first { to the last }.');
+            return options;
+        }
+        const isObject = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
+        if (!('youtube-deband' in data) || !(isObject(data.settings) || Array.isArray(data.presets))) {
+            options.notes.push('These settings aren\'t from YouTube Deband.');
+            return options;
+        }
+
+        const left = [];
+        for (const [key, value] of Object.entries(isObject(data.settings) ? data.settings : {})) {
+            const known = Object.keys(EXPORTED).includes(key);
+            options.settings = options.settings || known;
+            if (!known || !takesValue(key, value))
+                left.push(known ? EXPORTED[key] : key);
+            else if (value !== settings[key])
+                changes[key] = value;
+        }
+        const after = Object.assign({}, settings, changes);
+        if (after.hotkeyToggle === after.hotkeyPanel) {
+            left.push('the shortcuts, which would be the same');
+            delete changes.hotkeyToggle;
+            delete changes.hotkeyPanel;
+        }
+        options.found = Object.keys(changes).filter((k) => k !== 'preset').map((k) => `${EXPORTED[k]}: ` + (
+            k in CHOICES ? CHOICES[k].find(([v]) => v === changes[k])[1]
+            : k.startsWith('hotkey') ? formatCombo(changes[k])
+            : typeof changes[k] === 'boolean' ? (changes[k] ? 'on' : 'off') : changes[k]));
+
+        for (const p of Array.isArray(data.presets) ? data.presets : []) {
+            const name = isObject(p) && typeof p.name === 'string' ? p.name.trim() : '';
+            if (name && PRESET_KEYS.every((k) => inLimits(k, p[k])))
+                options.profiles.push(Object.assign({ name, about: inWords(p) }, presetValues(p)));
+            else
+                left.push(name ? `preset ${name}` : 'a preset without a name');
+        }
+        if (left.length)
+            options.notes.push(`Left out what this version doesn't have or can't take: ${left.join(', ')}.`);
+        return options;
+    }
+
+    // What the import box takes: exported settings or mpv options
+    const readImport = (text) => (/^\s*\{/.test(text) ? readExport(text) : readMpvOptions(text));
 
     // The panel lives in a shadow root, so YouTube's styles don't reach it and
     // these don't leak out. YouTube sets no style-src, so a <style> is allowed.
@@ -3982,7 +4104,7 @@ a:hover { text-decoration: underline; }
 .drop textarea { border-color: var(--accent); }
 .found { margin-top: 10px; border-radius: 8px; background: var(--raised); font-size: 12px; overflow-wrap: anywhere; }
 .part { padding: 8px 10px; }
-.part + .part { border-top: 1px solid var(--line); }
+.part:not([hidden]) + .part { border-top: 1px solid var(--line); }
 .check { display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; cursor: pointer; }
 .check input { flex: none; width: 14px; height: 14px; margin: 1px 0 0; accent-color: var(--accent); }
 .check .text > :first-child { font-weight: 500; }
@@ -4154,7 +4276,8 @@ a:hover { text-decoration: underline; }
         };
         // A button per option, the selected one highlighted, with what it
         // does written underneath
-        const choice = (key, title, options) => {
+        const choice = (key, title) => {
+            const options = CHOICES[key];
             const buttons = options.map(([v, text, about]) => el('button', {
                 type: 'button', role: 'radio', textContent: text, title: about,
                 onclick: () => applySetting(key, v),
@@ -4201,12 +4324,14 @@ a:hover { text-decoration: underline; }
             };
             return root;
         };
-        // A text box for mpv options, with what they come to written underneath
-        // before anything changes: what the top level sets, with Apply, and
-        // the profiles that set deband values, with ticks to keep as presets
-        const mpvImport = () => {
+        // A text box for exported settings or mpv options, with what they come
+        // to written underneath before anything changes. For mpv options that
+        // is what the top level sets, with Apply, and the profiles that set
+        // deband values, with ticks to keep as presets. For an export it is
+        // one list of ticks, for the settings and each preset.
+        const importBox = () => {
             const text = el('textarea', {
-                rows: 3, spellcheck: false, 'aria-label': 'mpv options',
+                rows: 3, spellcheck: false, 'aria-label': 'Exported settings or mpv options',
                 placeholder: 'deband-iterations=2\ndeband-threshold=35\nglsl-shaders=~~/CfL_Prediction.glsl',
                 oninput: () => {
                     const first = result.hidden;
@@ -4226,7 +4351,7 @@ a:hover { text-decoration: underline; }
                 if (files.length !== 1)
                     return say('Open one file at a time');
                 if (files[0].size > 1e6)
-                    return say(`${files[0].name} is too big to be an mpv.conf`);
+                    return say(`${files[0].name} is too big to be a settings file`);
                 try {
                     text.value = await files[0].text();
                 } catch (e) {
@@ -4236,7 +4361,7 @@ a:hover { text-decoration: underline; }
                 reveal();
             };
             const picker = el('input', {
-                type: 'file', accept: '.conf,.txt', hidden: true,
+                type: 'file', accept: '.json,.conf,.txt', hidden: true,
                 onchange: () => {
                     if (picker.files.length)
                         open([...picker.files]);
@@ -4251,22 +4376,50 @@ a:hover { text-decoration: underline; }
                 say(`Applied: ${options.found.join('; ')}`);
             }, 'primary'));
 
-            const unticked = new Set(); // names, kept while the text is edited
-            let rows = []; // [{ preset, tick }]
+            // Names of presets, or '' for the settings; kept while the text is edited
+            const unticked = new Set();
+            let rows = []; // [{ preset (null for the settings), tick }]
+            const title = el('div');
             const list = el('div');
             const more = el('div', { className: 'desc', textContent: 'Presets keep the four deband values, not a profile\'s vo or shaders.' });
-            const ticked = () => rows.filter((r) => r.tick.checked && !r.tick.disabled).map((r) => r.preset);
-            const save = button('Save as presets', () => {
-                const presets = ticked();
-                keepPresets(presets);
-                say(`Saved ${presets.map((p) => p.name).join(', ')}; pick ${presets.length === 1 ? 'it' : 'one'} under Preset on the Deband tab`);
+            const ticked = () => rows.filter((r) => r.tick.checked && !r.tick.disabled);
+            const save = button('', () => {
+                const options = readImport(text.value);
+                const picked = ticked();
+                const presets = picked.map((r) => r.preset).filter(Boolean);
+                const withSettings = picked.length > presets.length;
+                if (withSettings)
+                    applySettings(options.changes);
+                if (presets.length)
+                    keepPresets(presets);
+                if (options.exported)
+                    say('Imported ' + [withSettings && 'the settings', presets.length && `${presets.length} preset${presets.length === 1 ? '' : 's'}`]
+                        .filter(Boolean).join(' and '));
+                else
+                    say(`Saved ${presets.map((p) => p.name).join(', ')}; pick ${presets.length === 1 ? 'it' : 'one'} under Preset on the Deband tab`);
             }, 'primary');
             const refreshSave = () => { save.disabled = !ticked().length; };
-            const profiles = el('div', { className: 'part' }, el('div', { textContent: 'Profiles with deband values' }),
-                list, more, el('div', { className: 'row end' }, save));
+            const profiles = el('div', { className: 'part' }, title, list, more, el('div', { className: 'row end' }, save));
+            // A line of the list; what is done already can't be ticked off
+            const row = (preset, name, about, note, done) => {
+                const key = preset ? name : '';
+                const tick = el('input', {
+                    type: 'checkbox', checked: done || !unticked.has(key), disabled: done,
+                    onchange: () => {
+                        unticked[tick.checked ? 'delete' : 'add'](key);
+                        refreshSave();
+                    },
+                });
+                rows.push({ preset, tick });
+                return el('label', { className: 'check' }, tick, el('span', { className: 'text' },
+                    el('span', { textContent: name }),
+                    ...(note ? [el('span', { className: 'note', textContent: ' \u00b7 ' + note })] : []),
+                    el('span', { className: 'desc', textContent: about })));
+            };
 
             const notes = el('div', { className: 'advice' });
-            const result = el('div', { className: 'found' }, el('div', { className: 'part' }, found, apply), profiles);
+            const top = el('div', { className: 'part' }, found, apply);
+            const result = el('div', { className: 'found' }, top, profiles);
 
             const root = el('div', {
                 ondragover: (e) => {
@@ -4289,73 +4442,80 @@ a:hover { text-decoration: underline; }
             },
                 text,
                 el('div', { className: 'row end' },
-                    el('span', { className: 'desc', style: { flex: '1', marginTop: '0' }, textContent: 'Paste or drop your mpv.conf, some of its lines, or a command line.' }),
+                    el('span', { className: 'desc', style: { flex: '1', marginTop: '0' }, textContent: 'Paste or drop exported settings, your mpv.conf or some of its lines, or an mpv command line.' }),
                     button('Open file', () => picker.click()), picker),
                 result, notes);
 
             root.refresh = () => {
-                const options = readMpvOptions(text.value);
+                const options = readImport(text.value);
                 const any = options.found.length > 0;
                 found.replaceChildren(...(any ? options.found : [options.profiles.length
                     ? 'Nothing to apply outside the profiles.' : 'No deband, vo or shader options to apply.'])
                     .map((line) => el('div', { textContent: line })));
                 apply.hidden = !any;
+                top.hidden = !!options.exported;
 
                 rows = [];
-                list.replaceChildren(...options.profiles.map((p) => {
-                    // Presets are told apart by name in any case, and the
-                    // built-in ones keep theirs
-                    const builtIn = FACTORY_PRESETS.some((q) => sameName(q.name, p.name));
-                    const base = builtIn ? p.name + ' (mpv)' : p.name;
-                    let name = base;
-                    for (let i = 2; rows.some((r) => sameName(r.preset.name, name)); i++)
-                        name = `${base} ${i}`;
-                    const own = customPresets.find((q) => sameName(q.name, name));
-                    const saved = !!own && PRESET_KEYS.every((k) => own[k] === p[k]);
-                    const tick = el('input', {
-                        type: 'checkbox', checked: saved || !unticked.has(name), disabled: saved,
-                        onchange: () => {
-                            unticked[tick.checked ? 'delete' : 'add'](name);
-                            refreshSave();
-                        },
-                    });
-                    rows.push({ preset: Object.assign({}, p, { name }), tick });
-                    const note = saved ? 'Already saved' : own ? 'Replaces your preset' : builtIn ? `${p.name} is a built-in preset` : '';
-                    return el('label', { className: 'check' }, tick, el('span', { className: 'text' },
-                        el('span', { textContent: name }),
-                        ...(note ? [el('span', { className: 'note', textContent: ' \u00b7 ' + note })] : []),
-                        el('span', { className: 'desc', textContent: p.about })));
-                }));
+                list.replaceChildren(
+                    ...(options.settings ? [row(null, 'Settings', inOneLine(options.found), any ? '' : 'Same as now', !any)] : []),
+                    ...options.profiles.map((p) => {
+                        // Presets are told apart by name in any case, and the
+                        // built-in ones keep theirs
+                        const builtIn = FACTORY_PRESETS.some((q) => sameName(q.name, p.name));
+                        const base = builtIn ? `${p.name} (${options.exported ? 'imported' : 'mpv'})` : p.name;
+                        let name = base;
+                        for (let i = 2; rows.some((r) => r.preset && sameName(r.preset.name, name)); i++)
+                            name = `${base} ${i}`;
+                        const own = customPresets.find((q) => sameName(q.name, name));
+                        const saved = !!own && PRESET_KEYS.every((k) => own[k] === p[k]);
+                        const note = saved ? 'Already saved' : own ? 'Replaces your preset' : builtIn ? `${p.name} is a built-in preset` : '';
+                        return row(Object.assign({}, p, { name }), name, p.about, note, saved);
+                    }));
+                title.textContent = options.exported ? 'Exported settings' : 'Profiles with deband values';
+                save.textContent = options.exported ? 'Import' : 'Save as presets';
                 more.hidden = !options.more;
                 profiles.hidden = !rows.length;
                 refreshSave();
 
                 notes.replaceChildren(...options.notes.map((note) => el('div', { textContent: note })));
                 notes.hidden = !options.notes.length;
-                result.hidden = !text.value.trim();
+                result.hidden = !text.value.trim() || (top.hidden && profiles.hidden);
             };
             return root;
         };
-        const copyMpvConfig = async () => {
-            const config = mpvConfig();
+        const copy = async (text, done) => {
             try {
-                await navigator.clipboard.writeText(config);
+                await navigator.clipboard.writeText(text);
             } catch (e) {
                 // Not allowed here (in an embed, say): copy a selection
-                const text = el('textarea', { value: config, style: { position: 'fixed', opacity: '0' } });
-                box.append(text);
-                text.select();
+                const area = el('textarea', { value: text, style: { position: 'fixed', opacity: '0' } });
+                box.append(area);
+                area.select();
                 const copied = document.execCommand('copy');
-                text.remove();
+                area.remove();
                 if (!copied)
                     return say('The browser didn\'t allow copying');
             }
+            say(done);
+        };
+        // ", with <the user's presets><as>", or nothing if there are none
+        const withPresets = (one, several) => {
             const n = customPresets.length;
-            say(`Copied mpv.conf lines${n ? `, with ${n === 1 ? 'your preset as a profile' : `your ${n} presets as profiles`}` : ''}`);
+            return !n ? '' : n === 1 ? `, with your preset${one}` : `, with your ${n} presets${several}`;
+        };
+        const copyMpvConfig = () => copy(mpvConfig(), 'Copied mpv.conf lines' + withPresets(' as a profile', ' as profiles'));
+        const copySettings = () => copy(settingsExport(), 'Copied all settings' + withPresets('', ''));
+        const saveSettingsFile = () => {
+            const url = URL.createObjectURL(new Blob([settingsExport()], { type: 'application/json' }));
+            const name = 'youtube-deband-settings.json';
+            el('a', { href: url, download: name }).click();
+            setTimeout(() => URL.revokeObjectURL(url), 60000); // the browser may ask where to first
+            say(`Saving ${name}${withPresets('', '')}`);
         };
         // A button per codec that switches this video to it, the one playing
         // highlighted, and the codec to prefer for every video
-        const codecPicker = (preferences) => {
+        const codecPicker = () => {
+            const preferences = CHOICES.codec;
             const buttons = CODECS.map(([c, text]) => el('button', {
                 type: 'button', role: 'radio', textContent: text,
                 onclick: () => switchCodec(c),
@@ -4402,7 +4562,7 @@ a:hover { text-decoration: underline; }
             const select = el('select', {
                 'aria-label': 'Preferred quality',
                 onchange: (e) => applySetting('quality', e.target.value),
-            }, ...[['auto', 'Auto'], ['highest', 'Highest'], ...QUALITIES].map(([v, text]) => el('option', { value: v, textContent: text })));
+            }, ...CHOICES.quality.map(([v, text]) => el('option', { value: v, textContent: text })));
             const about = el('div', { className: 'about' });
             const root = el('div', null,
                 el('div', { className: 'row' }, el('span', { textContent: 'Preferred' }), select),
@@ -4428,47 +4588,24 @@ a:hover { text-decoration: underline; }
 
         const inputs = {
             enabled,
-            algo: choice('algo', 'Mode', [
-                ['gpu-next', 'gpu-next', 'mpv\'s default: vo=gpu-next debanding (libplacebo).'],
-                ['gpu', 'gpu', 'mpv\'s older vo=gpu debanding shader.'],
-                ['fast', 'Fast', 'For weak GPUs: gpu-next in a single pass, a fraction of the GPU work, nearly the same result.'],
-                ['fastest', 'Fastest', 'For the weakest GPUs: the browser plays the video itself, and only a small overlay of changes is drawn over it. Coarser grain.'],
-            ]),
+            algo: choice('algo', 'Mode'),
             preset: presetPicker(),
             iterations: param('iterations', 'Iterations'),
             threshold: param('threshold', 'Threshold'),
             range: param('range', 'Range'),
             grain: param('grain', 'Grain'),
             split: toggle('split'),
-            chroma: choice('chroma', 'Chroma upscaling', [
-                ['browser', 'Browser', 'The browser\'s own chroma upscaling, usually bilinear: color bleeds a little over sharp edges.'],
-                ['cfl', 'CfL', 'Chroma from Luma prediction: sharper color edges, as with mpv\'s CfL_Prediction.glsl.'],
-                ['cfl-lite', 'CfL Lite', 'CfL_Prediction_Lite.glsl: fewer samples and no smoothing pass. A bit cheaper.'],
-            ]),
-            codec: codecPicker([
-                ['auto', 'Auto', 'YouTube\'s own pick, usually AV1 or VP9.'],
-                ['av1', 'AV1', 'The best picture for the data, but GPUs from before about 2020 leave it to the CPU, which can stutter.'],
-                ['vp9', 'VP9', 'Decoded by the GPU on most systems from 2016 on, and offered up to 4K and beyond.'],
-                ['h264', 'H.264', 'Decoded by the GPU nearly everywhere, but YouTube usually offers it only up to 1080p, and it takes the most data.'],
-            ]),
+            chroma: choice('chroma', 'Chroma upscaling'),
+            codec: codecPicker(),
             quality: qualityPicker(),
-            matrix: choice('matrix', 'YCbCr matrix', [
-                ['auto', 'Auto', 'The one the browser converts this video with: BT.709 for nearly all of YouTube, BT.601 for some SD videos.'],
-                ['709', 'BT.709', 'The matrix of HD video, and of most video on YouTube.'],
-                ['601', 'BT.601', 'The matrix of some SD videos.'],
-            ]),
+            matrix: choice('matrix', 'YCbCr matrix'),
             snap: toggle('snap'),
             dither: toggle('dither'),
             ambient: toggle('ambient'),
-            backend: choice('backend', 'Renderer', [
-                ['auto', 'Auto', 'WebGL2 where the browser has it, otherwise WebGL1.'],
-                ['webgl2', 'WebGL2', 'Copies each frame, then debands the copy. What Auto uses in most browsers.'],
-                ['webgl1', 'WebGL1', 'For browsers without WebGL2, such as Tor Browser and Mullvad Browser.'],
-                ['webgpu', 'WebGPU', 'Reads frames straight from the decoder. In Brave this could flash a line across the video now and then.'],
-            ]),
+            backend: choice('backend', 'Renderer'),
             hotkeyToggle: hotkey('hotkeyToggle'),
             hotkeyPanel: hotkey('hotkeyPanel'),
-            mpv: mpvImport(), // no setting of its own; refreshed as presets and the mode change
+            importBox: importBox(), // no setting of its own; refreshed as settings and presets change
         };
 
         const presetName = el('input', {
@@ -4539,9 +4676,11 @@ a:hover { text-decoration: underline; }
                     line('Toggle debanding', 'Turns debanding on and off', inputs.hotkeyToggle),
                     line('Open this panel', 'Shows and hides these settings', inputs.hotkeyPanel),
                     el('div', { className: 'desc', textContent: 'Click a shortcut, then press the new keys; Esc cancels.' })),
-                group('Import from mpv', false, inputs.mpv),
-                group(null, false,
-                    line('Copy for mpv', 'These settings as mpv.conf lines, your presets as profiles', button('Copy', copyMpvConfig))),
+                group('Export', false,
+                    line('All settings', 'With your presets, to keep or for another browser', el('span', { className: 'row' },
+                        button('Copy', copySettings), button('Save file', saveSettingsFile))),
+                    line('For mpv', 'Debanding and presets as mpv.conf lines', button('Copy', copyMpvConfig))),
+                group('Import', false, inputs.importBox),
                 group(null, false, el('div', { className: 'row' }, reset)),
                 group('About', false,
                     el('div', { className: 'desc', style: { marginTop: '0' } },

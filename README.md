@@ -15,6 +15,7 @@ The bottom row stretches the contrast 5× so the steps show on any screen. YouTu
 - mpv's **gpu-next** (libplacebo) and **gpu** debanding, plus **Fast** and
   **Fastest** modes for weak GPUs and integrated graphics
 - mpv's four deband parameters, presets, and import from your own `mpv.conf`
+- Export and import of all settings, as a backup or for another browser
 - Optional **CfL** chroma upscaling, ported from the shaders mpv users load
 - Switching the video between YouTube's **AV1**, **VP9** and **H.264** streams,
   and a preferred codec and quality for every video
@@ -51,7 +52,7 @@ Greek and other non-Latin keyboard layouts, by the place of the key.
 <p>
   <img src="docs/panel-deband.png" width="270" align="top" alt="Settings panel, Deband tab: mode, preset, the four parameters and split compare">
   <img src="docs/panel-picture.png" width="270" align="top" alt="Settings panel, Picture tab: codec, quality, chroma upscaling, YCbCr matrix, luma snapping, dither and Smooth Ambient mode">
-  <img src="docs/panel-advanced.png" width="270" align="top" alt="Settings panel, Advanced tab: renderer, shortcuts, import from mpv and reset">
+  <img src="docs/panel-advanced.png" width="270" align="top" alt="Settings panel, Advanced tab: renderer, shortcuts, export, import and reset">
 </p>
 
 The panel has three tabs:
@@ -61,8 +62,8 @@ The panel has three tabs:
 - **Picture**: the video codec, the preferred quality, chroma upscaling, the
   YCbCr matrix, luma snapping, output dithering and smoothing
   Ambient mode
-- **Advanced**: the renderer, shortcuts, importing and copying mpv options, and
-  resetting
+- **Advanced**: the renderer, shortcuts, exporting and importing settings and
+  mpv options, and resetting
 
 The switch in its title bar turns debanding on and off, and Esc closes it.
 Drag the panel by its title bar to move it (it remembers where);
@@ -114,11 +115,28 @@ you already used updates that preset, and the bin button next to the list
 removes the selected one. When the values match no preset, the list shows
 **Custom**. **Reset all settings** doesn't remove your presets.
 
+### Exporting and importing settings
+
+**Export** on the Advanced tab gives every setting and your presets as text:
+**Copy** puts it on the clipboard, and **Save file** saves it as
+`youtube-deband-settings.json`. Use it as a backup, since clearing YouTube's
+site data removes the settings, or to move them to another browser.
+
+To bring them back, paste the text into **Import** under it, drop the file on it
+or pick it with **Open file**. That lists the settings that differ from yours
+and each preset, and changes nothing until you click **Import**. Untick what you
+don't want, such as the settings when someone sent you their presets. A preset
+named like one of yours replaces it, which the list says first.
+
+Values this version can't take are left out and listed, so an edited file or
+one from another version can't break anything. The panel's position and the
+messages dismissed with **Not now** aren't exported.
+
 ### Importing from mpv
 
-<img src="docs/panel-import.png" width="270" align="right" alt="Import from mpv: a pasted config, the values it sets with an Apply button, and two profiles ticked to save as presets">
+<img src="docs/panel-import.png" width="270" align="right" alt="Import: a pasted config, the values it sets with an Apply button, and two profiles ticked to save as presets">
 
-**Import from mpv** on the Advanced tab takes a whole `mpv.conf` (pasted, dropped
+**Import** on the Advanced tab also takes a whole `mpv.conf` (pasted, dropped
 on it or picked with **Open file**), a few lines of one, or an mpv command line.
 It reads them the way mpv does at startup and shows what they come to, without
 changing anything yet:
@@ -150,10 +168,11 @@ example one for network streams, which is what YouTube is.
 
 ### Copying to mpv
 
-**Copy for mpv** on the Advanced tab copies the settings in effect as
-`mpv.conf` lines, with your presets as profiles. **Import from mpv** reads them
-back, so it also works as a backup or for moving to another browser. Fast and
-Fastest are copied as `vo=gpu-next`.
+**Copy** next to **For mpv** on the Advanced tab copies the debanding settings in
+effect as `mpv.conf` lines, with your presets as profiles. Fast and Fastest are
+copied as `vo=gpu-next`. For a backup or another browser,
+[export all settings](#exporting-and-importing-settings) instead, since mpv has
+no counterpart for the codec, quality, renderer and other settings.
 
 ## Comparison
 
@@ -266,8 +285,7 @@ the final smoothing pass.
 - mpv runs CfL on the debanded planes. Here it runs on the planes before
   debanding and the deband change is added on top, which saves debanding luma
   into a render target first.
-- An `mpv.conf` pasted into **Import from mpv** that loads either shader
-  picks it.
+- An `mpv.conf` pasted into **Import** that loads either shader picks it.
 
 ## Codecs
 
@@ -403,7 +421,8 @@ on Windows, and has only been tested in Chromium.
 Violentmonkey (recommended), Tampermonkey, Greasemonkey, FireMonkey and
 Userscripts for Safari. The script uses no `GM_*` APIs. Settings and your
 presets are kept in youtube.com's `localStorage`, so clearing YouTube's site
-data resets them.
+data resets them; [export them](#exporting-and-importing-settings) first to keep
+them.
 
 ### Pages
 
