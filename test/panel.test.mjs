@@ -45,6 +45,25 @@ test('the player\'s button opens and closes it', async () => {
     assert.equal(await panelShown(page), true);
 });
 
+test('the PiP button can be removed from the player and brought back', async () => {
+    const shown = (name) => page.evaluate((name) => getComputedStyle(document.querySelector(name)).display !== 'none', name);
+    const flip = () => page.evaluate(() => [...document.querySelector('.yt-deband-panel').shadowRoot.querySelectorAll('.line')]
+        .find((line) => line.textContent.includes('PiP button in the player')).querySelector('.switch').click());
+    await clickText(page, 'Picture');
+    assert.equal(await shown('.yt-deband-pip'), true);
+    await flip();
+    assert.equal(await setting('pipButton'), false);
+    assert.equal(await shown('.yt-deband-pip'), false);
+    assert.equal(await shown('.yt-deband-settings'), true);
+    await page.reload();
+    await page.waitForSelector('.yt-deband-settings');
+    assert.equal(await shown('.yt-deband-pip'), false);
+    await press(page, 'b');
+    await clickText(page, 'Picture');
+    await flip();
+    assert.equal(await shown('.yt-deband-pip'), true);
+});
+
 test('shortcuts work wherever the focus is in it', async () => {
     let on = true;
     for (const control of ['.seg button:nth-child(3)', 'input[type=range]', 'input[type=number]']) {

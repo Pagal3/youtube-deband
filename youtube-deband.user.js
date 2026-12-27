@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.22.1
+// @version      1.23.0
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -79,7 +79,7 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.22.1'; // keep in sync with @version
+    const VERSION = '1.23.0'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
@@ -103,6 +103,7 @@
         hotkeyPanel: 'Ctrl+Alt+b',
         hotkeyPip: 'Ctrl+Alt+p',
         pip: true,          // open the debanded picture-in-picture window in place of the browser's own
+        pipButton: true,    // show the PiP button in the player's control bar
         split: false,       // left half original, right half debanded
         hintsOff: '',       // modes not to offer a lighter one in, when they can't keep up
         revision: 2,        // of the saved settings, for one-time migrations in loadSettings
@@ -2894,7 +2895,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             canvas.style.display = 'none';
             if (!status.startsWith('Paused'))
                 setStatus('Paused: the browser\'s picture-in-picture shows the video without debanding' +
-                          (PIP ? '; the PiP button opens a debanded one' : ''));
+                          (PIP ? `; ${settings.pipButton ? 'the PiP button' : formatCombo(settings.hotkeyPip)} opens a debanded one` : ''));
             return;
         }
         if (!onScreen)
@@ -3069,7 +3070,9 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     function refreshPlayerButton() {
         for (const b of document.querySelectorAll('.yt-deband-button')) {
             b.style.color = settings.enabled ? '' : 'rgba(255, 255, 255, 0.45)';
-            const [does, key] = b.classList.contains('yt-deband-pip') ? [pip ? 'Close picture-in-picture' : 'Debanded picture-in-picture', 'hotkeyPip']
+            const isPip = b.classList.contains('yt-deband-pip');
+            b.style.display = isPip && !settings.pipButton ? 'none' : '';
+            const [does, key] = isPip ? [pip ? 'Close picture-in-picture' : 'Debanded picture-in-picture', 'hotkeyPip']
                 : ['Deband settings', 'hotkeyPanel'];
             b.title = `${does} (${formatCombo(settings[key])})${settings.enabled ? '' : ', debanding is off'}`;
             b.setAttribute('aria-label', b.title);
@@ -3169,7 +3172,7 @@ body:hover .captions, .paused .captions { bottom: 52px; }
             return openPip();
         // Opened from the browser's toolbar, say, so it can't be replaced
         if (!pipHinted)
-            addMessage(`This picture-in-picture isn't debanded. The PiP button in the player or ${formatCombo(settings.hotkeyPip)} opens one that is.`, 8000,
+            addMessage(`This picture-in-picture isn't debanded. ${settings.pipButton ? 'The PiP button in the player or ' : ''}${formatCombo(settings.hotkeyPip)} opens one that is.`, 8000,
                        { bottom: '80px', left: '24px', maxWidth: '360px', background: 'rgba(28, 28, 28, 0.95)' });
         pipHinted = true;
     }
@@ -4504,7 +4507,7 @@ void main() {
         chroma: 'Chroma upscaling', matrix: 'YCbCr matrix', snap: 'Snap luma', dither: 'Dither',
         backend: 'Renderer', codec: 'Preferred codec', quality: 'Preferred quality', ambient: 'Smooth Ambient mode',
         hotkeyToggle: 'Toggle shortcut', hotkeyPanel: 'Panel shortcut', hotkeyPip: 'Picture-in-picture shortcut',
-        pip: 'Replace the browser\'s picture-in-picture', split: 'Split compare',
+        pip: 'Replace the browser\'s picture-in-picture', pipButton: 'PiP button in the player', split: 'Split compare',
     };
     const HOTKEYS = ['hotkeyToggle', 'hotkeyPanel', 'hotkeyPip'];
 
@@ -5212,6 +5215,7 @@ a:hover { text-decoration: underline; }
             hotkeyPanel: hotkey('hotkeyPanel'),
             hotkeyPip: hotkey('hotkeyPip'),
             pip: toggle('pip'),
+            pipButton: toggle('pipButton'),
             importBox: importBox(), // no setting of its own; refreshed as settings and presets change
         };
 
@@ -5283,7 +5287,8 @@ a:hover { text-decoration: underline; }
                     line('Smooth Ambient mode', 'Redraw the glow YouTube\'s Ambient mode puts around the player smoothly and dithered, without its banding. Follows the on/off switch.', inputs.ambient)),
                 ...(PIP ? [group('Picture-in-picture', false,
                     el('div', { className: 'row end', style: { margin: '0 0 12px', justifyContent: 'flex-start' } }, pipButton),
-                    line('Replace the browser\'s own', 'Open the debanded window when the browser\'s picture-in-picture opens, where the browser allows it. Firefox\'s own button can\'t be replaced.', inputs.pip))] : [])),
+                    line('Replace the browser\'s own', 'Open the debanded window when the browser\'s picture-in-picture opens, where the browser allows it. Firefox\'s own button can\'t be replaced.', inputs.pip),
+                    line('PiP button in the player', 'Show the button next to DB in the player\'s control bar. Without it, the shortcut and the button above still open the window.', inputs.pipButton))] : [])),
             advanced: el('div', { role: 'tabpanel', 'aria-label': 'Advanced' },
                 group('Renderer', false, inputs.backend, now),
                 group('Shortcuts', false,

@@ -412,6 +412,8 @@ What happens with the browser's own picture-in-picture depends on the browser:
 | Firefox, Tor / Mullvad Browser | Stays as it is. Firefox doesn't tell pages that its button was used, so use the PiP button instead. |
 
 **Replace the browser's own** on the Picture tab turns the replacing off.
+**PiP button in the player**, below it, removes the PiP button from the control
+bar when turned off; the shortcut and the panel still open the window.
 
 The window needs a browser with Document Picture-in-Picture; without it there is
 no PiP button. It was tested in Edge 159, Firefox 162 and Mullvad Browser 153.
