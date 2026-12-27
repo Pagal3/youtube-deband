@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.22.0
+// @version      1.22.1
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -79,7 +79,7 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.22.0'; // keep in sync with @version
+    const VERSION = '1.22.1'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
@@ -1939,9 +1939,13 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // and with the everyFrame setting off it updates on the first video frame
     // after this many ms: 15 times a second at 60 and 30 fps, 12 at 24 fps.
     // Showing a new canvas costs the browser more GPU time than all that is
-    // drawn into it, so that saves over half. But it leaves the overlay 30 ms
-    // behind the video on average (in Firefox), and in a scene that moves the
-    // changes then land beside the steps they are for, which mostly stay.
+    // drawn into it, so that saves over half. But the overlay is then up to
+    // five frames behind the video, and in a scene that moves the changes land
+    // beside the steps they are for, which mostly stay.
+    //
+    // Even drawn with every frame it reaches the screen one display refresh
+    // after the video, in Brave and Firefox (seen in recordings of a 60 Hz
+    // screen). Only a canvas that shows the picture as well avoids that.
     const OVERLAY_INTERVAL = 55;
 
     // The Fastest mode's renderer (see FS_FASTEST): one small pass into a
@@ -4465,7 +4469,7 @@ void main() {
             ['gpu-next', 'gpu-next', 'mpv\'s default: vo=gpu-next debanding (libplacebo).'],
             ['gpu', 'gpu', 'mpv\'s older vo=gpu debanding shader.'],
             ['fast', 'Fast', 'For weak GPUs: gpu-next in a single pass, a fraction of the GPU work, nearly the same result.'],
-            ['fastest', 'Fastest', 'For the weakest GPUs: the browser plays the video itself, and only a small overlay of changes is drawn over it. Coarser grain.'],
+            ['fastest', 'Fastest', 'Only if Fast stutters: the browser plays the video itself, under a small overlay of changes. That trails the video, so moving scenes keep some banding or show ghosting. Coarser grain.'],
         ],
         chroma: [
             ['browser', 'Browser', 'The browser\'s own chroma upscaling, usually bilinear: color bleeds a little over sharp edges.'],
@@ -5256,7 +5260,7 @@ a:hover { text-decoration: underline; }
         const pipButton = button('', togglePip);
 
         // Only there while Fastest is picked
-        const everyFrame = line('Update with every frame', 'Keeps the overlay in step with the video. Turned off it takes less GPU work, but updates only 12 to 15 times a second and hardly smooths scenes that move.', inputs.everyFrame);
+        const everyFrame = line('Update with every frame', 'Keeps the overlay as close behind the video as it can be. Turned off it takes less GPU work, but updates only 12 to 15 times a second and hardly smooths scenes that move.', inputs.everyFrame);
 
         const pages = {
             deband: el('div', { role: 'tabpanel', 'aria-label': 'Deband' },

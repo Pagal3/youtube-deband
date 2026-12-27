@@ -276,12 +276,17 @@ test('WebGPU starts over when the browser drops it, and gives up the second time
 
 test('switching debanding off shows the video itself', async (t) => {
     const { page } = await watch(t, { ...STRONG, snap: false });
+    // The message about it covers part of the picture for a moment
+    const messageGone = () => until('the message to go', () => page.evaluate(() =>
+        ![...document.querySelectorAll('[role=status]')].some((e) => /^Debanding (on|off)$/.test(e.textContent))));
     await drawing(page, 'WebGL2');
     await press(page, 'd');
     await until('the canvas to go', async () => !await canvasShown(page));
+    await messageGone();
     await shows(page, true, 'switched off');
     await press(page, 'd');
     await until('the canvas to come back', () => canvasShown(page));
+    await messageGone();
     await shows(page, false, 'switched on again');
 });
 

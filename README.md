@@ -204,7 +204,7 @@ the fewest bits there:
 | **gpu-next** | libplacebo's `pl_shader_deband()`, mpv's default | Most systems (the default)       |
 | **gpu**      | mpv's legacy `pass_sample_deband()`         | Matching mpv's `vo=gpu`               |
 | **Fast**     | gpu-next cut down to a single pass          | Weak GPUs                             |
-| **Fastest**  | Fast's changes alone, on a small overlay    | The weakest GPUs, laptops             |
+| **Fastest**  | Fast's changes alone, on a small overlay    | GPUs on which Fast stutters           |
 
 - **gpu-next** ports [libplacebo](https://code.videolan.org/videolan/libplacebo)'s
   `pl_shader_deband()`
@@ -236,8 +236,8 @@ which adds 10 to 20% to its total.
 
 ### Fastest
 
-If Fast still stutters, as it can on laptop integrated graphics, click
-**Fastest**. The other modes redraw every video frame on a canvas. Fastest
+Try Fast first, and pick **Fastest** only if that stutters, as it can with 60
+fps video on laptop integrated graphics. The other modes redraw every video frame on a canvas. Fastest
 leaves the video to the browser and lays a small transparent canvas over it
 that holds only the changes debanding makes:
 
@@ -247,26 +247,41 @@ that holds only the changes debanding makes:
   often, and the video plays on.
 - [Ambient mode](#ambient-mode) smoothing renders fewer pixels too.
 
-It uses Fast's algorithm and parameters and removes about as much banding. In
-return the grain is coarser, 2×2 pixels at 1080p, and the darkest shadows are
+It uses Fast's algorithm and parameters, and in still scenes it removes about as
+much banding. In scenes that move, the overlay trails the video, which leaves
+some banding and can look like ghosting. The browser shows the two separately,
+and the overlay reaches the screen one display refresh later. On a 60 Hz laptop
+it matched the picture 60% of the time with 24 fps video, and hardly ever with 60
+fps, where it was a frame behind. Fast draws both together and doesn't have this.
+
+The grain is coarser, 2×2 pixels at 1080p, and the darkest shadows are
 lifted and the brightest highlights lowered by up to half a code value (of 255),
 as an overlay can hardly darken what is nearly black. Black stays black.
 
 For the least GPU work, turn off **Update with every frame**, which the panel
 shows under the mode while Fastest is picked. The overlay then updates only 12
 to 15 times a second, since handing the browser a new canvas costs more than
-drawing it. Still scenes look the same, but the overlay runs about 30 ms behind
-the video on average (measured in Firefox). In scenes that move, its changes
-land beside the steps they are for, so a pan keeps most of its banding.
+drawing it. Still scenes look the same, but the overlay is then up to five frames
+behind, and a pan keeps most of its banding.
 
 Measured in Edge on a GeForce RTX 3060, counting only what comes on top of
 plain playback, Fastest takes about four fifths of Fast's GPU work at 1080p60,
-and less than half with the switch off. It hasn't been measured on integrated
-graphics yet.
+and less than half with the switch off. On a laptop's Intel UHD 620, in Brave at
+1080p, this is how busy the GPU was in one short run each:
 
-If video still stutters in Fastest with the switch off, the debanding isn't what holds it up: pick
-720p in YouTube's quality menu, and check that the browser decodes video in
-hardware.
+| Mode                | 24 fps | 60 fps |
+|---------------------|--------|--------|
+| No debanding        | 6%     | 12%    |
+| Fastest, switch off | 14%    | 20%    |
+| Fastest             | 16%    | 30%    |
+| Fast                | 22%    | 36%    |
+
+Fast played 24 fps video about as smoothly as Fastest there, but showed fewer
+frames of 60 fps video.
+
+If video still stutters in Fastest with the switch off, the debanding isn't what
+holds it up: pick 720p in YouTube's quality menu, and check that the browser
+decodes video in hardware.
 
 ## Chroma upscaling
 
