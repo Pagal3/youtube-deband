@@ -132,7 +132,24 @@ test('a preferred quality applies at once, and resetting it goes back to Auto', 
     assert.deepEqual(await calls(), [['quality', 'hd720', 'hd720'], ['quality', 'auto', 'auto']]);
 });
 
+test('updating with every frame can be turned off in Fastest only', async () => {
+    const line = () => page.evaluateHandle(() => [...document.querySelector('.yt-deband-panel').shadowRoot.querySelectorAll('.line')]
+        .find((e) => e.textContent.startsWith('Update with every frame')));
+    const shown = async () => (await line()).evaluate((e) => e.offsetHeight > 0);
+    assert.equal(await shown(), false);
+    await clickText(page, 'Fastest');
+    assert.equal(await shown(), true);
+    assert.equal(await setting('everyFrame'), true, 'on unless turned off');
+    await (await line()).click();
+    assert.equal(await setting('everyFrame'), false);
+    await clickText(page, 'Fast');
+    assert.equal(await shown(), false);
+    assert.equal(await setting('everyFrame'), false, 'kept for next time');
+});
+
 test('exported settings and presets import again', async () => {
+    await clickText(page, 'Fastest');
+    await (await inPanel(page, '.line:not([hidden]) .switch')).click();
     await clickText(page, 'Fast');
     await click(NAME);
     await page.keyboard.type('Mine');
@@ -156,6 +173,7 @@ test('exported settings and presets import again', async () => {
     assert.equal(await stored('yt-deband-settings'), null, 'only previewed so far');
     await clickText(page, 'Import');
     assert.equal(await setting('algo'), 'fast');
+    assert.equal(await setting('everyFrame'), false);
     assert.equal((await stored('yt-deband-presets'))[0].name, 'Mine');
 });
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Deband (mpv / libplacebo)
 // @namespace    youtube-deband
-// @version      1.21.1
+// @version      1.22.0
 // @description  Debands YouTube video in WebGL or WebGPU using a port of mpv's deband shaders (vo=gpu-next / libplacebo and legacy vo=gpu), with mpv's parameters.
 // @match        *://*.youtube.com/*
 // @match        *://www.youtube-nocookie.com/*
@@ -79,12 +79,13 @@
     const PRESETS_KEY = 'yt-deband-presets'; // the user's own presets, apart so Reset keeps them
     const PANEL_POS_KEY = 'yt-deband-panel-pos'; // where the panel was dragged to, apart so Reset keeps it
     const SWITCH_KEY = 'yt-deband-codec-switch'; // in sessionStorage: { video, codec } switched to for one video
-    const VERSION = '1.21.1'; // keep in sync with @version
+    const VERSION = '1.22.0'; // keep in sync with @version
 
     // Option ranges match mpv's deband_conf (video/out/gpu/video_shaders.c)
     const DEFAULTS = {
         enabled: true,
         algo: 'gpu-next',   // 'gpu-next' (libplacebo) | 'gpu' (legacy mpv shader) | 'fast' (single pass) | 'fastest' (overlay)
+        everyFrame: true,   // Fastest: update the overlay with every video frame, not every OVERLAY_INTERVAL
         iterations: 1,      // --deband-iterations=<0..16>
         threshold: 48,      // --deband-threshold=<0..4096>
         range: 16,          // --deband-range=<1..64>
@@ -125,7 +126,8 @@
           about: 'Only the faintest steps, with little grain. For high bitrate 1080p and up.' },
         { name: 'Animation', iterations: 4, threshold: 35, range: 16, grain: 4,
           about: 'Four gentle passes and almost no grain, which would show on the flat colors of anime and cartoons.' },
-        { name: 'Strong', iterations: 4, threshold: 64, range: 20, grain: 32,
+        // 64 would be 0.996 luma codes, just under the step of one code between bands
+        { name: 'Strong', iterations: 4, threshold: 66, range: 20, grain: 32,
           about: 'Four wide passes: smooths broad bands in skies, fog and gradients.' },
         { name: 'Aggressive', iterations: 4, threshold: 100, range: 8, grain: 32,
           about: 'A high threshold over a short reach: flattens hard, close-set steps like blocky dark scenes. Softens fine texture.' },
@@ -674,16 +676,16 @@ void main() {
     // Fast mode for weak GPUs: one pass straight from the RGB frame, with no
     // render targets, float textures or extensions, and 1 + 4 * iterations
     // texture fetches per pixel (the other modes make four passes). Same
-    // algorithm and parameters as gpu-next, with three shortcuts: chroma is
-    // debanded at full resolution with the same samples as luma, luma isn't
-    // snapped, and the random numbers come from a cheap float hash instead of
-    // pcg3d. YCbCr is linear in RGB, so averaging RGB averages YCbCr.
+    // algorithm and parameters as gpu-next, with two shortcuts: chroma is
+    // debanded at full resolution with the same samples as luma, and the
+    // random numbers come from a cheap float hash instead of pcg3d.
     const FAST = `
 uniform sampler2D u_src;
 uniform vec2 u_texSize;
 uniform float u_frame;
 uniform int u_iter;
 uniform float u_radius, u_threshold, u_grain;
+uniform bool u_snap;
 
 // A few multiply-adds and fracts: no integers (slow or missing on old GPUs
 // and WebGL1) and no trig. Inputs up to a few thousand, outputs ~9 bits.
@@ -695,21 +697,31 @@ vec3 rand3(vec3 p) {
 
 float fastSeed() { return mod(u_frame, 256.0) * 17.0; }
 
-// The frame debanded at texture coordinate pos, whose YCbCr is orig, with
-// the random numbers of pixel p
-vec3 fastDeband(vec2 p, vec2 pos, vec3 orig) {
+// A color of the frame in YCbCr, with the luma the video has for it
+vec3 fastYcc(vec3 rgb) {
+    vec3 ycc = rgb2ycc(rgb);
+    if (u_snap)
+        ycc.x = snapLuma(ycc.x);
+    return ycc;
+}
+
+// The frame debanded at texture coordinate pos, whose fastYcc is orig, with
+// the random numbers of pixel p. Where there is nothing to deband it is kept.
+vec3 fastDeband(vec2 p, vec2 pos, vec3 orig, vec3 kept) {
     vec2 pt = 1.0 / u_texSize;
-    vec3 res = orig;
+    vec3 res = kept;
     for (int i = 1; i <= 16; i++) {
         if (i > u_iter)
             break;
         vec2 d = rand3(vec3(p, fastSeed() + float(i))).xy * vec2(float(i) * u_radius, 6.283185);
         d = d.x * vec2(cos(d.y), sin(d.y)) * pt;
-        vec3 avg = rgb2ycc(0.25 * (TEX(u_src, pos + d).rgb +
-                                   TEX(u_src, pos + vec2(-d.x, d.y)).rgb +
-                                   TEX(u_src, pos - d).rgb +
-                                   TEX(u_src, pos + vec2(d.x, -d.y)).rgb));
-        res = mix(avg, res, vec3(greaterThan(abs(res - avg), vec3(u_threshold / float(i)))));
+        vec3 avg = 0.25 * (fastYcc(TEX(u_src, pos + d).rgb) +
+                           fastYcc(TEX(u_src, pos + vec2(-d.x, d.y)).rgb) +
+                           fastYcc(TEX(u_src, pos - d).rgb) +
+                           fastYcc(TEX(u_src, pos + vec2(d.x, -d.y)).rgb));
+        vec3 keep = vec3(greaterThan(abs(orig - avg), vec3(u_threshold / float(i))));
+        orig = mix(avg, orig, keep);
+        res = mix(avg, res, keep);
     }
     return res;
 }
@@ -727,11 +739,11 @@ void main() {
     vec2 pos = (p + 0.5) / u_texSize;
     vec3 rgb = TEX(u_src, pos).rgb;
     if (p.x >= u_split * u_texSize.x) {
-        vec3 orig = rgb2ycc(rgb);
-        vec3 res = fastDeband(p, pos, orig);
+        vec3 ycc = fastYcc(rgb);
+        vec3 res = fastDeband(p, pos, ycc, ycc);
         if (u_grain > 0.0)
             res += fastGrain(p, res);
-        rgb += dycc2rgb(res - orig);
+        rgb += dycc2rgb(res - rgb2ycc(rgb));
     }
     FRAG = finish(rgb);
 }`;
@@ -751,16 +763,22 @@ void main() {
     // does.
     //
     // Brightening needs no alpha if c may exceed it (u_add). Firefox adds such
-    // a c as it is. Chromium does too, but drops it when it converts the
-    // canvas to a display's color profile, so there alpha covers c.
+    // a c as it is, except on macOS. There, as in Chromium, it is dropped when
+    // the canvas is converted to the display's color profile, so alpha covers
+    // c. That isn't done everywhere, as a compositor that rounds down would
+    // then lose the brightening of shadows.
     //
-    // The canvas shows a few frames longer than the video frame it was made
-    // for, so what it does to a different one has to stay invisible: m is at
-    // most 8, 3% of the brightness. Darkening near black would take more, and
-    // so would brightening near white without u_add, so the change is shifted
-    // by half a code value there, up in the shadows and down in the
-    // highlights, away from the side that can't be reached. Pure black and
-    // white stay as they are.
+    // The canvas can show a few frames longer than the video frame it was made
+    // for, so what it does to a different one has to stay hard to see. m is
+    // at most 8 for brightening, 3% of the brightness, and 32 for darkening,
+    // 13%, which only shadows come near: it takes one code value away down to
+    // code 5 and two down to 13, where 8 would stop at 17 and 49. A channel
+    // too dark to lose any is left out, or it would raise m for nothing.
+    //
+    // Darkening near black would take more, and so would brightening near
+    // white without u_add, so the change is shifted by half a code value
+    // there, up in the shadows and down in the highlights, away from the side
+    // that can't be reached. Pure black and white stay as they are.
     const FS_FASTEST = YCC + FAST + `
 uniform sampler2D u_block; // the frame, filtered so the middle of a block is its average
 uniform vec2 u_size;
@@ -772,8 +790,10 @@ void main() {
     if (p.x >= u_split * u_size.x) {
         vec2 pos = (p + 0.5) / u_size;
         vec3 rgb = TEX(u_block, pos).rgb;
+        // A block's average is only a luma code of the video where it is flat.
+        // Elsewhere, where it isn't debanded, snapping would make it wrong.
         vec3 orig = rgb2ycc(rgb);
-        vec3 res = fastDeband(p, pos, orig);
+        vec3 res = fastDeband(p, pos, fastYcc(rgb), orig);
         if (u_grain > 0.0)
             res += fastGrain(p, res);
         vec3 code = rgb * 255.0;
@@ -781,7 +801,7 @@ void main() {
         if (u_dither) {
             // The pattern moves with each frame: these are blocks, not pixels
             vec2 q = gl_FragCoord.xy + 5.588238 * mod(u_frame, 64.0);
-            D += min(code, 0.5) * clamp(2.0 - code / 24.0, 0.0, 1.0)
+            D += min(code, 0.5) * clamp(2.0 - code / 8.0, 0.0, 1.0)
                + fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715))));
             if (!u_add)
                 D -= min(255.0 - code, 0.5) * clamp(2.0 - (255.0 - code) / 24.0, 0.0, 1.0);
@@ -789,10 +809,10 @@ void main() {
             D += 0.5;
         }
         D = floor(D);
-        vec3 need = max(-D - 0.48, 0.0) / max(rgb, 0.002);
+        vec3 need = max(-D - 0.48, 0.0) * step(0.5, 32.0 * rgb) / max(rgb, 0.002);
         if (!u_add)
-            need = max(need, max(D, 0.0) / max(1.0 - rgb, 0.002));
-        float m = min(ceil(max(need.r, max(need.g, need.b))), 8.0);
+            need = max(need, min(max(D, 0.0) / max(1.0 - rgb, 0.002), 8.0));
+        float m = min(ceil(max(need.r, max(need.g, need.b))), 32.0);
         o = vec4(clamp(D + floor(m * rgb + 0.5), 0.0, u_add ? 255.0 : m), m) / 255.0;
     }
     FRAG = o;
@@ -1270,16 +1290,24 @@ fn rand3(q: vec3f) -> vec3f {
 
 fn fastSeed() -> f32 { return (P.frame % 256.0) * 17.0; }
 
+fn fastYcc(rgb: vec3f) -> vec3f {
+    var ycc = rgb2ycc(rgb);
+    if (P.snap != 0u) {
+        ycc.x = snapLuma(ycc.x);
+    }
+    return ycc;
+}
+
 fn fastDeband(p: vec2f, pos: vec2f, orig: vec3f) -> vec3f {
     let pt = 1.0 / P.texSize;
     var res = orig;
     for (var i = 1; i <= P.iter; i++) {
         var d = rand3(vec3f(p, fastSeed() + f32(i))).xy * vec2f(f32(i) * P.radius, 6.283185);
         d = d.x * vec2f(cos(d.y), sin(d.y)) * pt;
-        let avg = rgb2ycc(0.25 * (srcPixel(pos + d) +
-                                  srcPixel(pos + vec2f(-d.x, d.y)) +
-                                  srcPixel(pos - d) +
-                                  srcPixel(pos + vec2f(d.x, -d.y))));
+        let avg = 0.25 * (fastYcc(srcPixel(pos + d)) +
+                          fastYcc(srcPixel(pos + vec2f(-d.x, d.y))) +
+                          fastYcc(srcPixel(pos - d)) +
+                          fastYcc(srcPixel(pos + vec2f(d.x, -d.y))));
         res = select(avg, res, abs(res - avg) > vec3f(P.threshold / f32(i)));
     }
     return res;
@@ -1298,12 +1326,11 @@ fn fastGrain(p: vec2f, res: vec3f) -> vec3f {
     let pos = (p + 0.5) / P.texSize;
     var rgb = srcPixel(pos);
     if (p.x >= P.split * P.texSize.x) {
-        let orig = rgb2ycc(rgb);
-        var res = fastDeband(p, pos, orig);
+        var res = fastDeband(p, pos, fastYcc(rgb));
         if (P.grain > 0.0) {
             res += fastGrain(p, res);
         }
-        rgb += dycc2rgb(res - orig);
+        rgb += dycc2rgb(res - rgb2ycc(rgb));
     }
     return finish(fc.xy, rgb);
 }`;
@@ -1847,6 +1874,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             if (this.fast) {
                 this.pass(this.prog('fast'), null, [['u_src', this.src, false]], (loc) => {
                     setDeband(loc, this, 0); // the frame is the plane; neutral is set in the shader
+                    gl.uniform1i(loc.u_snap, s.snap ? 1 : 0);
                     setOutput(loc);
                 });
                 return;
@@ -1908,10 +1936,12 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // (960x540 for 16:9), or on every pixel of smaller videos. Its cost
     // depends little on the video's resolution then.
     const OVERLAY_PIXELS = 960 * 540;
-    // and updates on the first video frame after this many ms: 15 times a
-    // second at 60 and 30 fps, 12 at 24 fps. Showing a new canvas costs the
-    // browser more GPU time than all that is drawn into it, and banding moves
-    // slowly.
+    // and with the everyFrame setting off it updates on the first video frame
+    // after this many ms: 15 times a second at 60 and 30 fps, 12 at 24 fps.
+    // Showing a new canvas costs the browser more GPU time than all that is
+    // drawn into it, so that saves over half. But it leaves the overlay 30 ms
+    // behind the video on average (in Firefox), and in a scene that moves the
+    // changes then land beside the steps they are for, which mostly stay.
     const OVERLAY_INTERVAL = 55;
 
     // The Fastest mode's renderer (see FS_FASTEST): one small pass into a
@@ -1987,7 +2017,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             gl.uniform1f(loc.u_threshold, s.threshold / 16.384 / 1000);
             gl.uniform1f(loc.u_grain, s.grain / 8.192 / 1000);
             gl.uniform1i(loc.u_dither, s.dither ? 1 : 0);
-            gl.uniform1i(loc.u_add, /Firefox\//.test(navigator.userAgent) ? 1 : 0);
+            gl.uniform1i(loc.u_snap, s.snap ? 1 : 0);
+            gl.uniform1i(loc.u_add, isFirefox && !/Macintosh/.test(navigator.userAgent) ? 1 : 0);
             gl.uniform1f(loc.u_split, s.split ? 0.5 : -1.0);
             gl.drawArrays(gl.TRIANGLES, 0, 3);
         }
@@ -2232,7 +2263,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             const output = { k, dither: s.dither ? 1 : 0, split: s.split ? 0.5 : -1.0 };
 
             if (this.fast) {
-                pass('fast', null, {}, Object.assign(deband(this, 0), output));
+                pass('fast', null, {}, Object.assign(deband(this, 0), { snap: s.snap ? 1 : 0 }, output));
             } else {
                 const srcParams = { k, srcSize: [this.w, this.h] };
                 pass('prepY', this.yPrep, {}, Object.assign({ snap: s.snap ? 1 : 0 }, srcParams));
@@ -2303,6 +2334,10 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
     // and the timer until its next update
     let overlay = false;
     let overlayTimer = null;
+    // With the everyFrame setting off the overlay is only updated every
+    // OVERLAY_INTERVAL. Otherwise it is drawn as often as the other modes'
+    // canvas.
+    let sparse = false;
 
     // Fingerprinting protection (Tor/Mullvad Browser) rounds timers to whole
     // 60 Hz frames (16.7 ms) and throttles video frame callbacks with them;
@@ -2468,13 +2503,31 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             inView.observe(v);
         onScreen = true;
         boxObservers = [resize, style, inView];
-        // Throttled callbacks still come as often as the overlay updates
-        countFrames = isFirefox && !coarseTimers && !overlay && !!v.getVideoPlaybackQuality;
-        watchFrames = !!v.requestVideoFrameCallback && (overlay || !(coarseTimers || countFrames));
-        perDisplayFrame = !watchFrames;
-        resetFrameWatch();
+        pickTiming();
         createDebander();
         schedule();
+    }
+
+    const wantsSparse = () => overlay && !settings.everyFrame;
+
+    // Settles what schedule() goes by for this video, mode and browser
+    function pickTiming() {
+        unschedule();
+        sparse = wantsSparse();
+        // Throttled callbacks still come as often as a sparse overlay updates
+        countFrames = isFirefox && !coarseTimers && !sparse && !!video.getVideoPlaybackQuality;
+        watchFrames = !!video.requestVideoFrameCallback && (sparse || !(coarseTimers || countFrames));
+        perDisplayFrame = !watchFrames;
+        resetFrameWatch();
+    }
+
+    function unschedule() {
+        if (frameCallbackId !== null && video.cancelVideoFrameCallback)
+            video.cancelVideoFrameCallback(frameCallbackId);
+        if (rafId !== null)
+            view.cancelAnimationFrame(rafId);
+        view.clearTimeout(overlayTimer);
+        frameCallbackId = rafId = overlayTimer = null;
     }
 
     function detach() {
@@ -2483,15 +2536,11 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
         for (const ev of RENDER_EVENTS)
             video.removeEventListener(ev, requestRender);
         video.removeEventListener('enterpictureinpicture', takeOverPip);
-        if (frameCallbackId !== null && video.cancelVideoFrameCallback)
-            video.cancelVideoFrameCallback(frameCallbackId);
         // A picture-in-picture window closing takes its callbacks with it
-        for (const id of [rafId, renderRequest]) {
-            if (id !== null)
-                view.cancelAnimationFrame(id);
-        }
-        view.clearTimeout(overlayTimer);
-        frameCallbackId = rafId = renderRequest = overlayTimer = null;
+        unschedule();
+        if (renderRequest !== null)
+            view.cancelAnimationFrame(renderRequest);
+        renderRequest = null;
         load.reset();
         for (const o of boxObservers)
             o.disconnect();
@@ -2636,7 +2685,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 if (!settings.enabled)
                     return;
                 rafId = view.requestAnimationFrame(tick);
-                if (overlay && now - lastDraw < OVERLAY_INTERVAL)
+                if (sparse && now - lastDraw < OVERLAY_INTERVAL)
                     return;
                 lastDraw = now;
                 if (!video || (video.paused && video.currentTime === lastTime))
@@ -2666,7 +2715,7 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
             return resetFrameWatch();
         // Asking for the next callback only when an update is due also spares
         // the page a rendering update for every frame in between
-        if (overlay) {
+        if (sparse) {
             draw();
             overlayTimer = view.setTimeout(() => {
                 overlayTimer = null;
@@ -2890,8 +2939,8 @@ fn upscaleChroma(p: vec2f, uv: vec2f, y: f32) -> vec2f { return cfl(p, y); }`;
                 const known = t1 - stats.since >= 1000 && t1 - stats.since < 2000;
                 if (!overlay)
                     load.check(known ? rate : 0, t1);
-                setStatus(`${working}${known && !overlay ? ` at ${rate.toFixed(0)} fps` : ''} on ${debander.api}`,
-                          `${debander.description}, ${overlay ? (known ? `updated ${rate.toFixed(0)} times a second` : 'updated')
+                setStatus(`${working}${known && !sparse ? ` at ${rate.toFixed(0)} fps` : ''} on ${debander.api}`,
+                          `${debander.description}, ${sparse ? (known ? `updated ${rate.toFixed(0)} times a second` : 'updated')
                               : `drawn per ${perDisplayFrame && !countFrames ? 'display' : 'video'} frame`}, ` +
                           `${(stats.cpu / stats.count).toFixed(2)} ms of CPU time each`);
                 stats.count = 0;
@@ -4167,6 +4216,8 @@ void main() {
             attach(video);
         else if (changed('algo'))
             load.reset();
+        if (video && sparse !== wantsSparse())
+            pickTiming();
         if (changed('enabled'))
             enabledChanged();
         refreshPanel();
@@ -4444,8 +4495,9 @@ void main() {
     // The settings an export holds, by what an import calls them. Left out are
     // the messages dismissed (hintsOff), which go by this computer's GPU.
     const EXPORTED = {
-        enabled: 'Debanding', algo: 'Mode', iterations: 'Iterations', threshold: 'Threshold', range: 'Range', grain: 'Grain',
-        preset: 'Preset', chroma: 'Chroma upscaling', matrix: 'YCbCr matrix', snap: 'Snap luma', dither: 'Dither',
+        enabled: 'Debanding', algo: 'Mode', everyFrame: 'Update with every frame',
+        iterations: 'Iterations', threshold: 'Threshold', range: 'Range', grain: 'Grain', preset: 'Preset',
+        chroma: 'Chroma upscaling', matrix: 'YCbCr matrix', snap: 'Snap luma', dither: 'Dither',
         backend: 'Renderer', codec: 'Preferred codec', quality: 'Preferred quality', ambient: 'Smooth Ambient mode',
         hotkeyToggle: 'Toggle shortcut', hotkeyPanel: 'Panel shortcut', hotkeyPip: 'Picture-in-picture shortcut',
         pip: 'Replace the browser\'s picture-in-picture', split: 'Split compare',
@@ -4713,10 +4765,9 @@ a:hover { text-decoration: underline; }
             ...content);
         // A setting with its description on the left and its control on the
         // right; clicking anywhere on it works the control
-        const line = (title, desc, control, fullOnly) => el('label', { className: fullOnly ? 'line full-only' : 'line' },
+        const line = (title, desc, control) => el('label', { className: 'line' },
             el('span', { className: 'text' },
                 el('span', { textContent: title }),
-                ...(fullOnly ? [el('span', { className: 'only', textContent: ' \u00b7 Not used by Fast and Fastest' })] : []),
                 el('span', { className: 'desc', textContent: desc })),
             control);
 
@@ -5138,6 +5189,7 @@ a:hover { text-decoration: underline; }
         const inputs = {
             enabled,
             algo: choice('algo', 'Mode'),
+            everyFrame: toggle('everyFrame'),
             preset: presetPicker(),
             iterations: param('iterations', 'Iterations'),
             threshold: param('threshold', 'Threshold'),
@@ -5203,9 +5255,12 @@ a:hover { text-decoration: underline; }
         const now = el('div', { className: 'now' });
         const pipButton = button('', togglePip);
 
+        // Only there while Fastest is picked
+        const everyFrame = line('Update with every frame', 'Keeps the overlay in step with the video. Turned off it takes less GPU work, but updates only 12 to 15 times a second and hardly smooths scenes that move.', inputs.everyFrame);
+
         const pages = {
             deband: el('div', { role: 'tabpanel', 'aria-label': 'Deband' },
-                group('Mode', false, inputs.algo, behind),
+                group('Mode', false, inputs.algo, everyFrame, behind),
                 group('Preset', false, inputs.preset),
                 group('Parameters', false,
                     inputs.iterations, inputs.threshold, inputs.range, inputs.grain, advice,
@@ -5218,7 +5273,7 @@ a:hover { text-decoration: underline; }
                 group('Chroma upscaling', true, inputs.chroma),
                 group('YCbCr matrix', false, inputs.matrix),
                 group(null, false,
-                    line('Snap luma', 'Round recovered luma to the 8-bit code grid, undoing the browser\'s RGB rounding.', inputs.snap, true),
+                    line('Snap luma', 'Round recovered luma to the 8-bit code grid, undoing the browser\'s RGB rounding.', inputs.snap),
                     line('Dither', 'Dither the output down to 8 bits, as mpv does.', inputs.dither)),
                 group('Ambient mode', false,
                     line('Smooth Ambient mode', 'Redraw the glow YouTube\'s Ambient mode puts around the player smoothly and dithered, without its banding. Follows the on/off switch.', inputs.ambient)),
@@ -5315,7 +5370,7 @@ a:hover { text-decoration: underline; }
         });
         root.attachShadow({ mode: 'open' }).append(el('style', { textContent: PANEL_CSS }), box);
         document.body.append(root);
-        return { root, box, inputs, advice, behind, pipButton, showStatus };
+        return { root, box, inputs, everyFrame, advice, behind, pipButton, showStatus };
     }
 
     function refreshPanel() {
@@ -5325,6 +5380,7 @@ a:hover { text-decoration: underline; }
         panel.pipButton.textContent = pip ? 'Close debanded window' : 'Open debanded window';
         for (const [key, input] of Object.entries(panel.inputs))
             input.refresh(settings[key]);
+        panel.everyFrame.hidden = settings.algo !== 'fastest';
         panel.advice.refresh();
         panel.behind.refresh();
         panel.box.classList.toggle('fast', settings.algo === 'fast' || settings.algo === 'fastest');

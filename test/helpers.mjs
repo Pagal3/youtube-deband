@@ -8,7 +8,7 @@ import puppeteer from 'puppeteer-core';
 
 const read = (path) => readFileSync(fileURLToPath(new URL(path, import.meta.url)));
 export const SCRIPT = read('../youtube-deband.user.js').toString();
-const VIDEO = read('bands.webm');
+const VIDEOS = { '/bands.webm': read('bands.webm'), '/dark.webm': read('dark.webm') };
 
 export const WATCH = 'https://www.youtube.com/watch?v=test';
 export const EMBED = 'https://www.youtube.com/embed/test';
@@ -116,8 +116,9 @@ export class Manager {
 // ----------------------------------------------------------------------
 
 // A page laid out like YouTube's, with a player that logs the calls made to
-// it. The video steps up one code of luma every 32 pixels: banding. It lasts a
-// minute, as the canvas hides for a moment where a video starts over.
+// it. The video steps up one code of luma every 32 pixels: banding, in dark
+// grey (bands.webm) or in shadows (dark.webm). It lasts a minute, as the canvas
+// hides for a moment where a video starts over.
 const PLAYER = `<!doctype html><html><head>HEAD</head><body style="margin:0;background:#111;color:#fff">
 <div id="movie_player" class="html5-video-player" style="position:relative;width:640px;height:360px">
 <div class="html5-video-container"><video class="html5-main-video" muted loop autoplay src="/bands.webm" style="position:absolute;left:0;top:0;width:640px;height:360px"></video></div>
@@ -147,7 +148,7 @@ export const savedSettings = (settings) => JSON.stringify({ json: JSON.stringify
 // Opens url with the script run by manager. local is youtube.com's
 // localStorage before that, head goes before the page's own scripts. Pages of
 // one browser share localStorage; context (createBrowserContext) keeps apart.
-export async function open(context, url, { manager = new Manager(), local = null, script = SCRIPT, head = '' } = {}) {
+export async function open(context, url, { manager = new Manager(), local = null, script = SCRIPT, head = '', video = 'bands' } = {}) {
     const page = await context.newPage();
     page.errors = [];
     page.on('pageerror', (e) => page.errors.push(e.message));
@@ -160,8 +161,8 @@ export async function open(context, url, { manager = new Manager(), local = null
             // As YouTube does, so scripts can only be put on the page by policy
             headers: { 'content-security-policy': 'require-trusted-types-for \'script\'' },
         });
-        if (pathname === '/bands.webm')
-            return request.respond({ contentType: 'video/webm', headers: { 'accept-ranges': 'none' }, body: VIDEO });
+        if (VIDEOS[pathname])
+            return request.respond({ contentType: 'video/webm', headers: { 'accept-ranges': 'none' }, body: VIDEOS[pathname] });
         if (pathname === '/script.js')
             return request.respond({ contentType: 'text/javascript; charset=utf-8', body: manager.wrap(script) });
         if (pathname === '/youtubei/v1/player')
@@ -169,7 +170,7 @@ export async function open(context, url, { manager = new Manager(), local = null
         if (request.resourceType() !== 'document')
             return request.respond({ status: 404 });
         if (host === 'www.youtube.com' && pathname !== '/empty')
-            return html(PLAYER.replace('HEAD', `${head}<script src="/script.js"></script>`));
+            return html(PLAYER.replace('HEAD', `${head}<script src="/script.js"></script>`).replace('/bands.webm', `/${video}.webm`));
         return html(host === 'www.youtube.com' ? '' : `<!doctype html><iframe src="${EMBED}" width="700" height="500" allow="autoplay"></iframe>`);
     });
     await page.exposeFunction('managerSet', (key, value, from) => manager.set(key, value, from));
@@ -237,7 +238,8 @@ export const canvasShown = (target) => target.evaluate(() => {
 // screen, in 8-bit codes, averaged over rows so dithering and grain mostly
 // cancel out: a bit over 1 for the bands as they are. rise is how much
 // brighter the last column is than the first, about 1 per 28 columns for the
-// video and 0 for a blank picture, which has no steps either.
+// video and 0 for a blank picture, which has no steps either. mean is the
+// average brightness, and bend how far the columns are from a straight line.
 export async function measure(page, left = 40, right = 600) {
     const png = await page.screenshot({ encoding: 'base64', clip: { x: 0, y: 40, width: 640, height: 240 } });
     return page.evaluate(async (png, left, right) => {
@@ -254,6 +256,10 @@ export async function measure(page, left = 40, right = 600) {
         let step = 0;
         for (let x = left; x < right; x++)
             step = Math.max(step, Math.abs(columns[x + 1] - columns[x]));
-        return { step, rise: columns[right] - columns[left] };
+        const shown = columns.slice(left, right + 1), mean = shown.reduce((a, b) => a + b) / shown.length;
+        const middle = (shown.length - 1) / 2;
+        const slope = shown.reduce((sum, v, i) => sum + v * (i - middle), 0) / shown.reduce((sum, _, i) => sum + (i - middle) ** 2, 0);
+        const bend = Math.sqrt(shown.reduce((sum, v, i) => sum + (v - mean - slope * (i - middle)) ** 2, 0) / shown.length);
+        return { step, rise: columns[right] - columns[left], mean, bend };
     }, png, left, right);
 }

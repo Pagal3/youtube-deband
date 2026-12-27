@@ -107,7 +107,7 @@ and the other settings stay as they are.
 | Default     | 1          | 48        | 16    | 32    | mpv's defaults                                   |
 | Subtle      | 1          | 32        | 16    | 16    | High bitrate 1080p and up                        |
 | Animation   | 4          | 35        | 16    | 4     | Anime and cartoons, where grain shows on flat colors |
-| Strong      | 4          | 64        | 20    | 32    | Broad bands in skies, fog and gradients          |
+| Strong      | 4          | 66        | 20    | 32    | Broad bands in skies, fog and gradients          |
 | Aggressive  | 4          | 100       | 8     | 32    | Hard, close-set steps like blocky dark scenes    |
 | Low bitrate | 4          | 128       | 16    | 48    | 480p and below, heavily compressed uploads       |
 
@@ -226,12 +226,13 @@ parameters, but in one pass straight from the video frame instead of four:
 - shaders are only compiled for the mode in use
 
 To keep it cheap, it debands chroma at full resolution with the same samples as
-luma (gpu-next works on half-resolution chroma) and doesn't snap luma, so the
-result is close to gpu-next but not identical.
+luma (gpu-next works on half-resolution chroma), so the result is close to
+gpu-next but not identical.
 
 On a GeForce RTX 3060 at 1080p, the debanding itself (without the frame upload
 that every mode shares) takes about a third of the GPU time of gpu-next on
-WebGL2, and a twentieth on WebGL1.
+WebGL2, and a twentieth on WebGL1. That was measured before Fast snapped luma,
+which adds 10 to 20% to its total.
 
 ### Fastest
 
@@ -242,25 +243,28 @@ that holds only the changes debanding makes:
 
 - It works on at most about half a megapixel (960×540 for 16:9), whatever the
   video's resolution, and nothing is redrawn at full size.
-- The overlay updates 12 to 15 times a second instead of with every frame,
-  since handing the browser a new canvas costs more than drawing it.
 - The video never waits for it. When the GPU is busy the overlay updates less
   often, and the video plays on.
 - [Ambient mode](#ambient-mode) smoothing renders fewer pixels too.
 
 It uses Fast's algorithm and parameters and removes about as much banding. In
-return the grain is coarser, 2×2 pixels at 1080p, and shadows are lifted and
-highlights lowered by half a code value (of 255), as an overlay can hardly
-darken what is nearly black. Black stays black.
+return the grain is coarser, 2×2 pixels at 1080p, and the darkest shadows are
+lifted and the brightest highlights lowered by up to half a code value (of 255),
+as an overlay can hardly darken what is nearly black. Black stays black.
+
+For the least GPU work, turn off **Update with every frame**, which the panel
+shows under the mode while Fastest is picked. The overlay then updates only 12
+to 15 times a second, since handing the browser a new canvas costs more than
+drawing it. Still scenes look the same, but the overlay runs about 30 ms behind
+the video on average (measured in Firefox). In scenes that move, its changes
+land beside the steps they are for, so a pan keeps most of its banding.
 
 Measured in Edge on a GeForce RTX 3060, counting only what comes on top of
-plain playback, it takes half of Fast's GPU work at 1080p60. Compared with the
-half resolution pass that Fastest was before 1.19.0, it takes 56% less at
-1080p60, 74% less at 4K60 and about 20% less at 1080p30. In Firefox, Tor and
-Mullvad Browser it also no longer draws once per display refresh. It hasn't
-been measured on integrated graphics yet.
+plain playback, Fastest takes about four fifths of Fast's GPU work at 1080p60,
+and less than half with the switch off. It hasn't been measured on integrated
+graphics yet.
 
-If video still stutters in Fastest, the debanding isn't what holds it up: pick
+If video still stutters in Fastest with the switch off, the debanding isn't what holds it up: pick
 720p in YouTube's quality menu, and check that the browser decodes video in
 hardware.
 
