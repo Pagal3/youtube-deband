@@ -539,7 +539,17 @@ npm test
 They run the script in a headless browser on a stand-in for YouTube's page, with
 nothing going online, and check the picture, the panel, the settings, codecs and
 picture-in-picture. Everything is drawn on the CPU, so no GPU is needed. Set
-`BROWSER_PATH` to use another Chromium browser. GitHub runs them on every push.
+`BROWSER_PATH` to use another Chromium browser.
+
+The picture tests take most of the time. `npm run test:quick` leaves them out.
+
+GitHub runs all the tests on every push to `next` or `main`. Userscript managers
+update from `main`, so push to `next` first, and to `main` once the tests pass:
+
+```
+git push origin main:next
+git push origin main
+```
 
 `npm run test:live` checks the parts that depend on YouTube on a real watch page.
 Run it when something stops working, as YouTube changes often.
