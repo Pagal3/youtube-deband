@@ -4,11 +4,11 @@ A userscript that removes color banding from YouTube video in the browser, using
 WebGL and WebGPU ports of [mpv](https://mpv.io/)'s deband shaders with mpv's own
 parameters.
 
-![Original vs debanded, desert sky, with a contrast-boosted row below](docs/deband-sky.png)
+![Original above, debanded below: the bands in a dark night sky turn into a smooth gradient](docs/deband-night.png)
 
-<sub>Left: the video as the browser shows it. Right: debanded with the default settings.
-The bottom row stretches the contrast 5× so the steps show on any screen. YouTube's
-1080p stream of Sintel at 6:10, at its own pixel size; more in [Comparison](#comparison).</sub>
+<sub>Top: the video as the browser shows it. Bottom: debanded with the default settings.
+Colors and contrast are untouched. YouTube's 480p stream of HERO at 1:40, as shown
+in fullscreen on a 1080p screen; more in [Comparison](#comparison).</sub>
 
 **Features**
 
@@ -179,23 +179,41 @@ no counterpart for the codec, quality, renderer and other settings.
 
 ## Comparison
 
-Each image shows the same part of one frame of YouTube's 1080p stream of
-Sintel, at its own pixel size: original on the left, debanded with the default
-settings on the right. Banding is a step of one or two code values, which is
-easy to miss in a screenshot on a bright screen but hard to unsee on a large
-one in a dark room, so the bottom row stretches the contrast of both sides by
-the same factor.
+Each image shows the same part of one frame of a YouTube stream, original on the
+left or top and debanded on the right or bottom, as they look in fullscreen on
+a 1080p screen.
+Except in the one marked ×5, colors and contrast are the video's own. Click an
+image to see it at full size, and turn up the screen's brightness for the dark
+ones.
 
-Fog at 0:38, where the original turns out to be a patchwork of flat blocks:
+A cloudy sky in Cosmos Laundromat at 3:52, 480p, default settings. The original
+is a patchwork of flat blocks:
 
-![Original vs debanded, fog, with a contrast-boosted row below](docs/deband-fog.png)
+![Original above, debanded below: the blocky sky behind a character turns smooth](docs/deband-sky.png)
 
-A dark cave at 10:40. Near-black areas band the most, since the encoder spends
-the fewest bits there:
+The same sky in 1080p, where the blocks are smaller but still there:
 
-![Original vs debanded, dark cave, with a contrast-boosted row below](docs/deband-dark.png)
+![Original vs debanded, a cloudy sky in 1080p](docs/deband-1080p.png)
 
-<sub>Sintel © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), [durian.blender.org](https://durian.blender.org)</sub>
+Dark fog in Spring at 5:34, 1080p, default settings. Dark areas band the most,
+since the encoder spends the fewest bits there:
+
+![Original vs debanded, dark fog in 1080p](docs/deband-dark.png)
+
+The same picture with the contrast of both sides stretched 5×, to show what is
+there on any screen. The default settings soften most of the blocks and leave
+faint traces of the hardest ones:
+
+![Original vs debanded, the same dark fog with the contrast stretched 5×](docs/deband-contrast.png)
+
+Lamplight on a wall in Charge at 1:58, 480p, with the **Low bitrate** preset,
+which smooths the hard edges of heavily compressed video and adds some grain:
+
+![Original vs debanded, lamplight on a wall in 480p](docs/deband-lowbitrate.png)
+
+<sub>HERO and [Cosmos Laundromat](https://gooseberry.blender.org) © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+Spring and Charge © Blender Foundation, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), [studio.blender.org](https://studio.blender.org).
+All cropped and labeled, one with the contrast stretched.</sub>
 
 ## Modes
 
@@ -372,10 +390,10 @@ badly, and not because of the video: YouTube draws a blurred storyboard
 thumbnail into a canvas of about 110×75 pixels and lets the browser stretch
 it over an area up to twice the player's size, rounding the result to 8 bits.
 
-![YouTube's Ambient mode glow vs the smoothed one, plain and contrast boosted](docs/ambient.png)
+![YouTube's Ambient mode glow, in vertical stripes, vs the smoothed one](docs/ambient.png)
 
-<sub>The glow left of the player in theater mode, Big Buck Bunny at 2:27, paused.
-Left to right: YouTube's, smoothed, and both with the contrast stretched 5×.
+<sub>Part of the glow left of the player in theater mode, Big Buck Bunny at 2:27, paused.
+Left: YouTube's. Right: smoothed. Enlarged 3×, with the colors and contrast untouched.
 Big Buck Bunny © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).</sub>
 
 **Smooth Ambient mode** on the Picture tab (on by default) redraws it on a
